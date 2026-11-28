@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# bin/converge — run one convergence step for quantum. Called by the Makefile;
+# usable on its own.
+#
+#   bin/converge [--guarded] [--reboot] STAMP PLAYBOOK [ansible-playbook args...]
+#
+# Every step is: dry run (--check --diff) -> nothing to change? done.
+#                                          -> changes? [guarded: ask] -> apply.
+# A --reboot step that applied changes records the boot it ran in and stops;
+# the next run after a reboot re-applies (idempotent) to verify, then completes.
+#
+# Exit codes: 0 done, 1 failed, 2 declined, 3 waiting for a reboot.
+# Status: UNTESTED on quantum.
+set -euo pipefail
+
+guarded=0 reboot=0
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --guarded) guarded=1 ;;
+    --reboot)  reboot=1 ;;
+    *) echo "unknown option $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+stamp=${1:?stamp path}; playbook=${2:?playbook}; shift 2
+step=$(basename "$stamp")
+
+state=$(dirname "$(dirname "$stamp")")
+mkdir -p "$state/logs" "$(dirname "$stamp")"
+log="$state/logs/$(date +%F-%H%M%S)-$step.log"
+pending="$stamp.reboot-pending"
+boot_id=$(cat /proc/sys/kernel/random/boot_id)
+
+say()  { printf '\n\033[1m[%s]\033[0m %s\n' "$step" "$*"; }
+# Prompt and answer both go through the terminal on fd 3. No terminal = no.
+# (2026-10-04: an earlier version silenced read's stderr to hide the "no tty"
+# error, which also hid the prompt itself, so make appeared to just fail.)
+ask() {
+  local a=''
+  { exec 3<>/dev/tty; } 2>/dev/null || return 1
+  printf '%s [y/N] ' "$1" >&3
+  read -r a <&3 || a=''
+  exec 3>&-
+  [[ $a == [yY] ]]
+}
+
+# sudo-rs breaks Ansible's -K prompt (ansible.cfg), so credentials are cached
+# up front and kept warm: a multi-GB `apt install rocm` outlives the 15 min.
+sudo -v
+( while sleep 60; do sudo -n -v 2>/dev/null || exit; done ) &
+keepalive=$!
+trap 'pkill -P $keepalive 2>/dev/null; kill $keepalive 2>/dev/null || true' EXIT
+
+# Unbuffered: piped through tee, Python otherwise holds task banners back in
+# its buffer and a long task looks like the previous one hanging.
+play() { PYTHONUNBUFFERED=1 ansible-playbook "$playbook" "$@" 2>&1 | tee -a "$log"; return "${PIPESTATUS[0]}"; }
+changed() { grep -E '^quantum +:' "$log" | tail -1 | sed -E 's/.*changed=([0-9]+).*/\1/'; }
+
+# --- Resuming after a reboot ---------------------------------------------------
+if [[ -f $pending ]]; then
+  if [[ $(cat "$pending") == "$boot_id" ]]; then
+    say "applied, waiting for a reboot. Reboot, then run make again."
+    exit 3
+  fi
+  say "rebooted since apply; re-applying to verify ($log)"
+  play --diff "$@" || { say "post-reboot verification FAILED (see $log)"; exit 1; }
+  rm -f "$pending"; touch "$stamp"
+  say "verified after reboot"
+  exit 0
+fi
+
+# --- Dry run --------------------------------------------------------------------
+say "dry run: $playbook $* ($log)"
+if ! play --check --diff "$@"; then
+  say "dry run FAILED; nothing was applied"
+  exit 1
+fi
+if [[ $(changed) == 0 ]]; then
+  touch "$stamp"; say "already converged"
+  exit 0
+fi
+
+# --- Apply ----------------------------------------------------------------------
+if (( guarded )) && [[ ${YES_GUARDED:-0} != 1 ]]; then
+  ask "GUARDED step '$step': apply the changes shown above?" || { say "declined"; exit 2; }
+fi
+say "applying"
+play --diff "$@" || { say "apply FAILED (see $log)"; exit 1; }
+
+if (( reboot )) && [[ $(changed) != 0 ]]; then
+  echo "$boot_id" > "$pending"
+  say "applied; this step needs a reboot before it is verified."
+  if ask "Reboot now?"; then sudo systemctl reboot; fi
+  exit 3
+fi
+touch "$stamp"
+say "done"

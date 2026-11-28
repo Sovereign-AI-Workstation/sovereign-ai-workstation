@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""bin/update — find newer container releases and move quantum to them.
+
+  bin/update --check                 look only; change nothing
+  bin/update                         look, show the table, ask, then apply
+  bin/update --rollback              restore the pins from before the last update
+  options: --only NAME[,NAME]  --groups apps,monitoring  --yes  --no-data-backup
+           --host-vars PATH --no-apply   (test mode: rewrite a copy, apply nothing)
+
+Reads update-manifest.yml and inventory/host_vars/quantum.yml. For each
+component it asks the registry (anonymously, read-only) for the newest stable
+tag that fits the pinned tag's shape, resolves that tag's manifest digest, and
+compares. Applying means, in order: back up host_vars and the apps' data, write
+the new tag + digest pins, regenerate ../compose/apps (make compose), pre-pull
+the images, stop the app units being updated, back up their data, then converge
+playbooks/apps.yml and playbooks/monitoring.yml with bin/converge.
+
+The digest is read from the registry at this moment and not otherwise verified
+(trust on first use, as in bin/prereqs); read the release notes first. A pinned
+tag whose registry digest has changed since it was pinned is reported RETAGGED
+and is never applied automatically.
+
+Not touched: the perimeter and boundary images, Ollama, ROCm, apt, models.
+Status: UNTESTED on quantum.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+MANIFEST = ROOT / "update-manifest.yml"
+HOST_VARS = ROOT / "inventory" / "host_vars" / "quantum.yml"
+STATE = Path(os.environ.get("STATE", Path.home() / ".local/state/quantum-ansible"))
+ACCEPT = ",".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+REGISTRY_HOST = {"docker.io": "registry-1.docker.io"}
+
+
+# --- registry client (anonymous, read-only) ---------------------------------
+class Registry:
+    def __init__(self):
+        self.tokens = {}
+
+    def _token(self, challenge):
+        params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        key = (params.get("realm"), params.get("service"), params.get("scope"))
+        if key not in self.tokens:
+            q = {k: v for k, v in (("service", params.get("service")), ("scope", params.get("scope"))) if v}
+            url = params["realm"] + "?" + urllib.parse.urlencode(q)
+            with urllib.request.urlopen(url, timeout=30) as r:
+                body = json.load(r)
+            self.tokens[key] = body.get("token") or body.get("access_token")
+        return self.tokens[key]
+
+    def get(self, host, path, accept=None):
+        url = f"https://{host}{path}"
+        token = None
+        for attempt in range(2):
+            headers = {"User-Agent": "quantum-bin-update/1"}
+            if accept:
+                headers["Accept"] = accept
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            try:
+                return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60)
+            except urllib.error.HTTPError as e:
+                challenge = e.headers.get("WWW-Authenticate", "")
+                if e.code == 401 and attempt == 0 and challenge.lower().startswith("bearer"):
+                    token = self._token(challenge)
+                    continue
+                raise
+
+    def tags(self, registry, repo):
+        host = REGISTRY_HOST.get(registry, registry)
+        path, out = f"/v2/{repo}/tags/list?n=1000", []
+        for _ in range(100):
+            r = self.get(host, path)
+            out += json.load(r).get("tags") or []
+            m = re.search(r'<([^>]+)>;\s*rel="next"', r.headers.get("Link", ""))
+            if not m:
+                return out
+            path = m.group(1)
+        raise RuntimeError(f"{registry}/{repo}: more than 100 tag pages")
+
+    def manifest(self, registry, repo, ref):
+        host = REGISTRY_HOST.get(registry, registry)
+        r = self.get(host, f"/v2/{repo}/manifests/{ref}", accept=ACCEPT)
+        body = r.read()
+        got = "sha256:" + hashlib.sha256(body).hexdigest()
+        header = r.headers.get("Docker-Content-Digest")
+        if header and header != got:
+            raise RuntimeError(f"{repo}:{ref}: registry header {header} != body hash {got}")
+        return got, body
+
+    def digest(self, registry, repo, ref):
+        return self.manifest(registry, repo, ref)[0]
+
+
+def split_image(image):
+    """docker.io/prom/prometheus:v3.14.0 -> (docker.io, prom/prometheus, v3.14.0)"""
+    ref, _, tag = image.rpartition(":")
+    registry, _, repo = ref.partition("/")
+    if registry == "docker.io" and "/" not in repo:
+        repo = "library/" + repo
+    return registry, repo, tag
+
+
+def version_tuple(tag, prefix, suffix):
+    m = re.fullmatch(re.escape(prefix) + r"(\d+)\.(\d+)\.(\d+)" + re.escape(suffix), tag)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def newest_stable(tags, current, max_major):
+    m = re.fullmatch(r"(v?)(\d+\.\d+\.\d+)(.*)", current)
+    if not m:
+        raise ValueError(f"pinned tag {current!r} is not semver; use rule: digest")
+    prefix, suffix = m.group(1), m.group(3)
+    best = None
+    for t in tags:
+        v = version_tuple(t, prefix, suffix)
+        if v and (max_major is None or v[0] <= max_major) and (best is None or v > best[0]):
+            best = (v, t)
+    return best[1] if best else current
+
+
+# --- host_vars pins ----------------------------------------------------------
+def read_pins(path):
+    data = yaml.safe_load(path.read_text())
+    return data
+
+
+def write_pins(path, changes, today):
+    """changes: {var: (new_tag_image, new_digest)}. Line edits, comments kept."""
+    text = path.read_text()
+    for var, (image, digest) in changes.items():
+        text, n1 = re.subn(rf"^({var}_image:\s*)\S+", lambda m: m.group(1) + image, text, flags=re.M)
+        text, n2 = re.subn(rf'^({var}_image_digest:\s*)"sha256:[0-9a-f]{{64}}"[^\n]*',
+                           lambda m: f'{m.group(1)}"{digest}"   # bin/update {today}', text, flags=re.M)
+        if n1 != 1 or n2 != 1:
+            raise RuntimeError(f"{path.name}: expected one {var}_image and one {var}_image_digest line, "
+                               f"found {n1} and {n2}; nothing written")
+    path.write_text(text)
+
+
+# --- plan --------------------------------------------------------------------
+def plan(manifest, hv, only, groups):
+    reg, rows = Registry(), []
+    for name, c in manifest["components"].items():
+        if only and name not in only:
+            continue
+        if groups and c["group"] not in groups and c.get("update", True):
+            continue
+        missing = [k for k in (f"{c['var']}_image", f"{c['var']}_image_digest") if k not in hv]
+        if missing:
+            rows.append(dict(name=name, c=c, tag="?", latest="?", status="ERROR", kind="", error=f"host_vars lacks {', '.join(missing)}"))
+            continue
+        image, pinned = hv[f"{c['var']}_image"], hv[f"{c['var']}_image_digest"]
+        registry, repo, tag = split_image(image)
+        row = dict(name=name, c=c, image=image, pinned=pinned, tag=tag, registry=registry, repo=repo,
+                   latest=tag, digest=pinned, status="current", kind="", error=None)
+        try:
+            on_tag, body = reg.manifest(registry, repo, tag)
+            # The pin may be a platform manifest inside today's index (what
+            # `podman pull` reports) rather than the index digest: same content.
+            children = {m.get("digest") for m in json.loads(body).get("manifests", [])}
+            moved = on_tag != pinned and pinned not in children
+            if on_tag != pinned and not moved:
+                row["note"] = "pin is the platform manifest of the tag's current index (same content)"
+            if moved:
+                try:
+                    reg.digest(registry, repo, pinned)
+                    row["note"] = f"{tag} now points at different content; the pinned image is still on the registry"
+                except urllib.error.HTTPError:
+                    row["note"] = f"{tag} now points at different content; the pinned image is gone from the registry"
+            if c.get("rule") == "digest":
+                row["digest"] = on_tag
+                if moved:
+                    row["status"], row["kind"] = "UPDATE", "digest"
+            else:
+                latest = newest_stable(reg.tags(registry, repo), tag, c.get("max_major"))
+                row["latest"] = latest
+                row["digest"] = on_tag if latest == tag else reg.digest(registry, repo, latest)
+                if latest == tag and moved:
+                    row["status"] = "RETAGGED"     # tag moved to other content: never auto-applied
+                elif latest != tag:
+                    row["status"] = "UPDATE"
+                    shape = re.fullmatch(r"(v?)\d+\.\d+\.\d+(.*)", tag).group(1, 2)
+                    old, new = version_tuple(tag, *shape), version_tuple(latest, *shape)
+                    row["kind"] = ("MAJOR" if new[0] != old[0] else
+                                   "minor (0.x: may break)" if new[0] == 0 and new[1] != old[1] else
+                                   "minor" if new[1] != old[1] else "patch")
+            if not c.get("update", True) and row["status"] == "UPDATE":
+                row["status"] = "newer (not managed)"
+        except Exception as e:  # network, auth, parse: report, never guess
+            row["status"], row["error"] = "ERROR", f"{type(e).__name__}: {e}"
+        rows.append(row)
+    return rows
+
+
+def show(rows):
+    print(f"{'component':16} {'group':10} {'pinned':22} {'latest':22} status")
+    for r in rows:
+        latest = r["latest"] if r["status"] != "ERROR" else "?"
+        extra = f"  [{r['kind']}]" if r["kind"] else ""
+        print(f"{r['name']:16} {r['c']['group']:10} {r['tag']:22} {latest:22} {r['status']}{extra}")
+        if r["status"] in ("UPDATE", "newer (not managed)", "RETAGGED"):
+            print(f"{'':16} {'':10} notes: {r['c'].get('notes', '-')}")
+        if r["c"].get("hold") and r["status"] != "ERROR":
+            print(f"{'':16} {'':10} capped at v{r['c']['max_major']}: {r['c']['hold']}")
+        if r.get("note"):
+            print(f"{'':16} {'':10} {r['note']}")
+        if r["status"] == "RETAGGED":
+            print(f"{'':16} {'':10} investigate before trusting it: a moved tag is a supply-chain signal")
+        if r["error"]:
+            print(f"{'':16} {'':10} {r['error']}")
+
+
+# --- apply -------------------------------------------------------------------
+def run(cmd, **kw):
+    print("+ " + " ".join(str(x) for x in cmd), flush=True)
+    return subprocess.run([str(x) for x in cmd], check=True, cwd=ROOT, **kw)
+
+
+def confirm(question, assume_yes):
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        print("not a terminal: pass --yes to apply non-interactively", file=sys.stderr)
+        return False
+    return input(f"{question} [y/N] ").strip().lower() == "y"
+
+
+def backup_data(manifest, hv, rows, run_dir):
+    data_root = Path(hv["apps_data_root"])
+    dirs = sorted({d for r in rows for d in r["c"].get("backup", [])})
+    for d in dirs:
+        src = data_root / d
+        if not src.is_dir():
+            print(f"  skip backup of {src}: not a directory")
+            continue
+        out = run_dir / f"{d}.tar.gz"
+        run(["tar", "-C", data_root, "-czf", out, d])
+        os.chmod(out, 0o600)
+        print(f"  {out} ({out.stat().st_size // 2**20} MiB)")
+
+
+def apply(manifest, hv, rows, args, today):
+    todo = [r for r in rows if r["status"] == "UPDATE" and r["c"].get("update", True)]
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_dir = STATE / "update" / ts
+    run_dir.mkdir(parents=True, mode=0o700)
+    host_vars = args.host_vars or HOST_VARS
+    shutil.copy2(host_vars, run_dir / "quantum.yml.before")
+
+    stopping = sorted({u for r in todo for u in r["c"].get("units", [])})
+    groups = sorted({r["c"]["group"] for r in todo})
+    (run_dir / "meta.json").write_text(json.dumps({
+        "groups": groups, "host_vars": str(host_vars),
+        "changes": {r["name"]: [r["tag"], r["latest"]] for r in todo}}, indent=2))
+
+    changes = {r["c"]["var"]: (r["image"].rsplit(":", 1)[0] + ":" + r["latest"], r["digest"]) for r in todo}
+    write_pins(host_vars, changes, today)
+    print(f"pins written to {host_vars}; previous copy in {run_dir}/quantum.yml.before")
+    if args.no_apply:
+        return 0
+
+    run(["ansible-playbook", "playbooks/compose.yml"])
+    for r in todo:
+        run(["podman", "pull", "--quiet", f"{r['image'].rsplit(':', 1)[0]}@{r['digest']}"])
+    if stopping:
+        run(["systemctl", "--user", "stop", *stopping])
+    if not args.no_data_backup:
+        print("backing up app data (units are stopped, so the copy is consistent):")
+        backup_data(manifest, hv, todo, run_dir)
+    for g in groups:
+        spec = manifest["groups"][g]
+        run([ROOT / "bin" / "converge", STATE / "stamps" / spec["stamp"], spec["playbook"]])
+    print("\nrunning images:")
+    for r in todo:
+        subprocess.run(["podman", "inspect", "-f", "{{.Name}}  {{.ImageName}}", r["c"]["container"]], cwd=ROOT)
+    return 0
+
+
+def doc_drift(rows):
+    print("\nversions to correct in the docs (not edited automatically):")
+    root = ROOT.parent.parent
+    for r in rows:
+        if r["status"] != "UPDATE":
+            continue
+        old = re.sub(r"^v|-.*$", "", r["tag"])
+        hits = subprocess.run(["grep", "-rIl", "--include=*.md", "-F", old, str(root)],
+                              capture_output=True, text=True).stdout.splitlines()
+        for h in hits[:6]:
+            print(f"  {r['name']} {old}: {os.path.relpath(h, root)}")
+    print("  Operator Reference §9.1/§9.2 holds version numbers; update it with the pins.")
+
+
+def rollback(args):
+    runs = sorted((STATE / "update").glob("*/meta.json"))
+    if not runs:
+        print("no recorded update to roll back", file=sys.stderr)
+        return 1
+    meta_path = runs[-1]
+    meta, run_dir = json.loads(meta_path.read_text()), meta_path.parent
+    host_vars = Path(meta["host_vars"])
+    print(f"restoring {host_vars} from {run_dir}/quantum.yml.before")
+    for k, (a, b) in meta["changes"].items():
+        print(f"  {k}: {b} -> {a}")
+    print("This restores the pins only. Schema migrations are not undone: if an app "
+          f"misbehaves, restore its data from {run_dir}/*.tar.gz after stopping its unit.")
+    if not confirm("Roll back?", args.yes):
+        return 2
+    shutil.copy2(run_dir / "quantum.yml.before", host_vars)
+    run(["ansible-playbook", "playbooks/compose.yml"])
+    manifest = yaml.safe_load(MANIFEST.read_text())
+    for g in meta["groups"]:
+        spec = manifest["groups"][g]
+        run([ROOT / "bin" / "converge", STATE / "stamps" / spec["stamp"], spec["playbook"]])
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--rollback", action="store_true")
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--no-data-backup", action="store_true")
+    ap.add_argument("--no-apply", action="store_true", help="test mode: rewrite pins only")
+    ap.add_argument("--host-vars", type=Path)
+    ap.add_argument("--only", type=lambda s: set(s.split(",")))
+    ap.add_argument("--groups", type=lambda s: set(s.split(",")), default={"apps", "monitoring"})
+    args = ap.parse_args()
+    if args.rollback:
+        return rollback(args)
+
+    manifest = yaml.safe_load(MANIFEST.read_text())
+    hv = read_pins(args.host_vars or HOST_VARS)
+    rows = plan(manifest, hv, args.only, args.groups | {"perimeter"})
+    show(rows)
+    todo = [r for r in rows if r["status"] == "UPDATE" and r["c"].get("update", True)]
+    if any(r["status"] == "ERROR" for r in rows):
+        print("\nsome lookups failed; fix the network or re-run before applying", file=sys.stderr)
+        if not args.check:
+            return 1
+    if args.check or not todo:
+        print("\n" + (f"{len(todo)} update(s) available" if todo else "nothing to update"))
+        return 0
+    print(f"\n{len(todo)} update(s). Apps are stopped briefly and their data is backed up first.")
+    if not confirm("Apply?", args.yes):
+        return 2
+    today = datetime.date.today().isoformat()
+    rc = apply(manifest, hv, rows, args, today)
+    doc_drift(todo)
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as e:
+        print(f"\nbin/update: step failed (exit {e.returncode}). Pins were already written; "
+              "`bin/update --rollback` restores the previous ones.", file=sys.stderr)
+        sys.exit(1)

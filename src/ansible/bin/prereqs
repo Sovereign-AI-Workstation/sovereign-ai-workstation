@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# bin/prereqs — the host conditions every playbook assumes, checked and fixed
+# in place. Idempotent; the Makefile runs it before any step.
+#   1. dpkg not mid-transaction (refuses if a kernel/GPU package is pending)
+#   2. playbooks/init.yml readable (restored from git if it is all NUL, H13)
+#   3. Ansible collections installed
+#   4. download pins in host_vars (Tetragon verified against its release
+#      checksum; amdgpu-install trust-on-first-use, confirmed by you)
+#   5. secrets that only you can provide (the gateway's upstream API key), read
+#      without echo. The OpenClaw GitHub token is gone (ADR-0001 A9); roles/openclaw
+#      generates its own gateway token.
+# Status: UNTESTED on quantum.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+hv=inventory/host_vars/quantum.yml
+for tool in ansible-playbook ansible-galaxy; do
+  command -v "$tool" >/dev/null || { echo "[prereqs] $tool not found: create ~/.virtualenvs/ansible or set ANSIBLE_VENV=<venv> for make" >&2; exit 1; }
+done
+say() { printf '\n\033[1m[prereqs]\033[0m %s\n' "$*"; }
+# Prompt and answer both go through the terminal on fd 3. No terminal = no.
+# (2026-10-04: an earlier version silenced read's stderr to hide the "no tty"
+# error, which also hid the prompt itself, so make appeared to just fail.)
+ask() {
+  local a=''
+  { exec 3<>/dev/tty; } 2>/dev/null || return 1
+  printf '%s [y/N] ' "$1" >&3
+  read -r a <&3 || a=''
+  exec 3>&-
+  [[ $a == [yY] ]]
+}
+hv_get() { sed -nE "s/^$1: *\"?([^\"]*)\"?.*/\1/p" "$hv"; }
+hv_set() { python3 - "$hv" "$1" "$2" <<'PY'
+import re,sys; p,k,v=sys.argv[1:]; s=open(p).read()
+s,n=re.subn(rf'^{k}:.*$', f'{k}: "{v}"', s, count=1, flags=re.M); assert n==1, k
+open(p,'w').write(s)
+PY
+}
+
+# 1 --- dpkg ----------------------------------------------------------------------
+pending=$(sudo dpkg --audit 2>&1 || true)
+if [[ -n $pending ]]; then
+  say "dpkg has unfinished packages:"; echo "$pending"
+  # Run in system.slice, not this terminal's scope: on 2026-10-04 systemd-oomd
+  # killed the Konsole tab (and dpkg with it) during the amdgpu DKMS build,
+  # because the user slice crossed 50% memory pressure. DKMS parallelism is
+  # capped for the same reason (/etc/dkms/framework.conf.d/sovereign.conf).
+  if grep -qE '^ (linux-|amdgpu|amdrocm|rocm|hip|hsa)' <<<"$pending"; then
+    say "kernel/GPU packages are pending: finishing them rebuilds DKMS modules and initramfs images (can take 20+ min)."
+  fi
+  ask "Finish with 'dpkg --configure -a' in a system scope?" || exit 1
+  sudo install -d -m 0755 /etc/dkms/framework.conf.d
+  printf 'parallel_jobs=%s\n' "$(( $(nproc) / 3 > 0 ? $(nproc) / 3 : 1 ))" \
+    | sudo tee /etc/dkms/framework.conf.d/sovereign.conf >/dev/null
+  sudo systemd-run --unit=sovereign-dpkg-configure --collect --wait --pipe --quiet \
+    -E DEBIAN_FRONTEND=noninteractive -E NEEDRESTART_MODE=l \
+    dpkg --configure -a || exit 1
+  [[ -z $(sudo dpkg --audit 2>&1) ]] || { say "dpkg still reports unfinished packages"; sudo dpkg --audit; exit 1; }
+fi
+
+# 2 --- zeroed files (H13) -------------------------------------------------------------
+# ntfs3 + prealloc + no UPS can leave a file with its size but no data. Any
+# all-NUL file in the tree fails here, by name, before a playbook parses it.
+# Restored from git when the vault has history; otherwise a person decides.
+mapfile -t zeroed < <(find . -type f \( -name '*.yml' -o -name '*.yaml' -o -name '*.j2' -o -name '*.cfg' \) \
+  -size +0 -exec sh -c '! tr -d "\000" < "$1" | grep -q .' _ {} \; -print)
+for f in "${zeroed[@]}"; do
+  if root=$(git rev-parse --show-toplevel 2>/dev/null); then
+    rel=$(git rev-parse --show-prefix)${f#./}
+    for rev in $(git -C "$root" log --format=%H -- "$rel"); do
+      if git -C "$root" show "$rev:$rel" | tr -d '\0' | grep -q .; then
+        git -C "$root" show "$rev:$rel" > "$f"; say "restored $f from $(git -C "$root" log -1 --format='%h %ad' --date=short "$rev")"; continue 2
+      fi
+    done
+  fi
+  say "$f is all NUL (H13) and there is no good copy in git history. Restore or rewrite it by hand."
+  exit 1
+done
+
+# 3 --- collections -----------------------------------------------------------------
+ansible-galaxy collection list ansible.posix >/dev/null 2>&1 \
+  || ansible-galaxy collection install -r requirements.yml
+
+# 4 --- pins -------------------------------------------------------------------------
+tv=$(sed -nE 's/^tetragon_version: *"?([^"]*)"?.*/\1/p' roles/tetragon/defaults/main.yml)
+if [[ -z $(hv_get tetragon_sha256) ]]; then
+  base="https://github.com/cilium/tetragon/releases/download/v$tv/tetragon-v$tv-amd64.tar.gz"
+  say "pinning Tetragon v$tv against its release checksum"
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL "$base" -o "$tmp/t.tgz"; curl -fsSL "$base.sha256sum" -o "$tmp/t.sha"
+  want=$(awk '{print $1}' "$tmp/t.sha"); got=$(sha256sum "$tmp/t.tgz" | awk '{print $1}')
+  [[ ${#want} == 64 && $want == "$got" ]] || { say "checksum mismatch ($want vs $got)"; exit 1; }
+  hv_set tetragon_sha256 "$got"; say "tetragon_sha256 = $got"
+fi
+if [[ -z $(hv_get rocm_driver_install_sha256) ]]; then
+  url=$(sed -nE 's/^rocm_driver_install_url: *(https[^ ]+).*/\1/p' roles/rocm/defaults/main.yml)
+  got=$(curl -fsSL "$url" | sha256sum | awk '{print $1}')
+  say "amdgpu-install: AMD publishes no checksum or signed index for this .deb."
+  echo "  $url"; echo "  sha256 $got"
+  if ask "Pin it (trust on first use)?"; then hv_set rocm_driver_install_sha256 "$got"; else exit 1; fi
+fi
+
+# Perimeter images (roles/pki, roles/caddy): the tag is pulled by this user's
+# rootless Podman and its digest pinned in host_vars, trust on first use.
+for k in caddy step_ca prometheus loki grafana blackbox podman_exporter lemonade speech; do
+  if [[ -z $(hv_get ${k}_image_digest) ]]; then
+    img=$(hv_get ${k}_image)
+    say "pinning $img by digest"
+    podman pull -q "$img" >/dev/null || { say "podman pull $img failed"; exit 1; }
+    got=$(podman image inspect --format '{{.Digest}}' "$img")
+    [[ $got =~ ^sha256:[0-9a-f]{64}$ ]] || { say "no digest for $img ($got)"; exit 1; }
+    echo "  $img"; echo "  $got"
+    if ask "Pin it (trust on first use)?"; then hv_set ${k}_image_digest "$got"; else exit 1; fi
+  fi
+done
+
+# 5 --- secrets you provide ------------------------------------------------------------
+# The gateway's upstream API key (Invariant 4): a 0600 file in a 0700 directory
+# outside the vault, mounted read-only into the gateway. Never in env, units or
+# the vault. printf is a builtin, so the key is not on any process command line.
+# Skipped for the platform tier (PREREQS_SECRETS=0 from the Makefile, reinstall
+# runbook 0.14): nothing there talks to a cloud model, so asking now is premature.
+cred_dir="$HOME/.config/sovereign-stack/credentials"
+if [[ ${PREREQS_SECRETS:-1} != 1 ]]; then
+  say "platform tier: not asking for the gateway's API key (run bin/prereqs before 'make ai')"
+elif [[ ! -s $cred_dir/anthropic.key ]]; then
+  say "The gateway needs its upstream API key in $cred_dir/anthropic.key. Paste it; input is hidden, Enter skips."
+  read -r -s -p "key: " key </dev/tty; echo
+  if [[ -n $key ]]; then
+    install -d -m 0700 "$HOME/.config/sovereign-stack" "$cred_dir"
+    ( umask 077; printf '%s' "$key" > "$cred_dir/anthropic.key" )
+    unset key; say "stored $cred_dir/anthropic.key (0600)"
+  else
+    unset key; say "skipped: cloud calls through the gateway fail until it exists"
+  fi
+fi
+say "ok"

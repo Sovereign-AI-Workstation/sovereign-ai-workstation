@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""bin/quadlet-to-compose — render rootless Quadlet pods as podman-compose files.
+
+  quadlet-to-compose [--check] SRC_DIR OUT_DIR
+
+SRC_DIR holds rendered *.pod and *.container Quadlet files (playbooks/compose.yml
+renders the roles' own templates there, with the host's real variables). One
+compose file per pod is written to OUT_DIR as <pod>.yml.
+
+The Quadlets are the source of truth; the compose files are generated and never
+edited. --check writes nothing, prints a diff and exits 1 when OUT_DIR is stale.
+
+Fail closed: a Quadlet directive this script does not map is an error, not a
+silent omission, and so is anything that would break an invariant (a published
+port without the 127.0.0.1: prefix, an image without a digest, host
+networking, a secret-looking environment value).
+
+Needs python3 and PyYAML. Status: UNTESTED on quantum (rendered and dry-run
+only, with a stub podman).
+"""
+import argparse
+import difflib
+import re
+import shlex
+import sys
+from pathlib import Path
+
+import yaml
+
+POD_KEYS = {"PodName", "Network", "PublishPort", "UserNS"}
+CONTAINER_KEYS = {
+    "ContainerName", "Pod", "Image", "Volume", "Environment", "EnvironmentFile",
+    "NoNewPrivileges", "User", "Exec",
+}
+# [Unit] and [Service] keys with a compose equivalent, or deliberately dropped.
+UNIT_IGNORED = {"Description", "Wants", "After", "Requires"}
+SERVICE_KEYS = {"Restart"}
+SERVICE_IGNORED = {"TimeoutStartSec"}   # compose has no start timeout; podman-compose waits
+SECRET_KEY = re.compile(r"(PASSWORD|SECRET|TOKEN|API_KEY|_KEY)$")
+PLACEHOLDERS = {"gateway"}              # documented placeholders, not secrets
+
+
+class ConvertError(Exception):
+    pass
+
+
+def parse_quadlet(path):
+    """-> {section: {key: [values]}} plus the comment lines of the file."""
+    sections, comments, cur = {}, [], None
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            text = line.lstrip("#").strip()
+            if text and "Ansible managed" not in text and "ansible_managed" not in text:
+                comments.append(text)
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = sections.setdefault(line[1:-1], {})
+            continue
+        if cur is None or "=" not in line:
+            raise ConvertError(f"{path.name}: cannot parse line: {raw!r}")
+        key, value = line.split("=", 1)
+        cur.setdefault(key.strip(), []).append(value.strip())
+    return sections, comments
+
+
+def home_var(text):
+    """~user/... or /home/user/... -> ${HOME}/..., so the file is user-independent."""
+    return re.sub(r"^(~[^/:]*|/home/[^/:]+)(?=/)", "${HOME}", text)
+
+
+def escape_dollar(text):
+    """Compose interpolates $; Quadlet values are literal."""
+    return text.replace("$", "$$")
+
+
+def first(d, key, path):
+    vals = d.get(key)
+    if not vals:
+        raise ConvertError(f"{path}: missing {key}=")
+    if len(vals) > 1:
+        raise ConvertError(f"{path}: {key}= given {len(vals)} times")
+    return vals[0]
+
+
+def check_keys(section, allowed, ignored, where):
+    unknown = set(section) - allowed - ignored
+    if unknown:
+        raise ConvertError(
+            f"{where}: no compose mapping for {', '.join(sorted(unknown))}; "
+            "extend bin/quadlet-to-compose (or drop the directive) so the "
+            "compose file does not silently differ from the Quadlet")
+
+
+def convert_container(path, sections, stem_to_name):
+    where = path.name
+    check_keys(sections.get("Container", {}), CONTAINER_KEYS, set(), f"{where} [Container]")
+    check_keys(sections.get("Unit", {}), set(), UNIT_IGNORED, f"{where} [Unit]")
+    check_keys(sections.get("Service", {}), SERVICE_KEYS, SERVICE_IGNORED, f"{where} [Service]")
+    c = sections["Container"]
+
+    name = first(c, "ContainerName", where)
+    image = first(c, "Image", where)
+    if "@sha256:" not in image:
+        raise ConvertError(f"{where}: image {image!r} is not pinned by digest")
+
+    svc = {"image": image, "container_name": name}
+    if "User" in c:
+        svc["user"] = first(c, "User", where)
+    if "Exec" in c:
+        svc["command"] = shlex.split(first(c, "Exec", where))
+    if c.get("NoNewPrivileges", ["false"])[0].lower() == "true":
+        svc["security_opt"] = ["no-new-privileges:true"]
+    if "Restart" in sections.get("Service", {}):
+        svc["restart"] = first(sections["Service"], "Restart", where)
+    if "EnvironmentFile" in c:
+        svc["env_file"] = [home_var(v) for v in c["EnvironmentFile"]]
+    if "Volume" in c:
+        svc["volumes"] = [home_var(v) for v in c["Volume"]]
+
+    env = {}
+    for line in c.get("Environment", []):
+        for token in shlex.split(line):
+            k, sep, v = token.partition("=")
+            if not sep:
+                raise ConvertError(f"{where}: Environment={line!r} has no '='")
+            if SECRET_KEY.search(k) and v not in PLACEHOLDERS:
+                raise ConvertError(
+                    f"{where}: {k} looks like a secret with an inline value "
+                    "(invariant 4); use a *_FILE variable or an env_file")
+            env[k] = escape_dollar(v)
+    if env:
+        svc["environment"] = env
+
+    requires = sections.get("Unit", {}).get("Requires", [])
+    if requires:
+        deps = {}
+        for unit in requires:
+            stem = unit.removesuffix(".service")
+            if stem not in stem_to_name:
+                raise ConvertError(f"{where}: Requires={unit} is not in this pod's Quadlets")
+            deps[stem_to_name[stem]] = {"condition": "service_started"}
+        svc["depends_on"] = deps
+
+    description = " ".join(sections.get("Unit", {}).get("Description", []))
+    return name, svc, first(c, "Pod", where), description
+
+
+def convert(src, out):
+    pods, containers = {}, []
+    for p in sorted(src.glob("*.pod")):
+        sec, comments = parse_quadlet(p)
+        check_keys(sec.get("Pod", {}), POD_KEYS, set(), f"{p.name} [Pod]")
+        check_keys(sec.get("Unit", {}), set(), UNIT_IGNORED, f"{p.name} [Unit]")
+        pods[p.name] = (sec, comments)
+    for c in sorted(src.glob("*.container")):
+        containers.append((c, *parse_quadlet(c)))
+    if not pods:
+        raise ConvertError(f"no *.pod files in {src}")
+
+    # Unit name (file stem) -> ContainerName, for Requires=.
+    stem_to_name = {c.stem: first(sec["Container"], "ContainerName", c.name)
+                    for c, sec, _ in containers}
+
+    files = {}
+    for pod_file, (psec, pcomments) in pods.items():
+        pod = psec["Pod"]
+        pod_name = first(pod, "PodName", pod_file)
+        members = [(c, sec, com) for c, sec, com in containers
+                   if first(sec["Container"], "Pod", c.name) == pod_file]
+        if not members:
+            raise ConvertError(f"{pod_file}: no container references it")
+
+        services, notes = {}, {}
+        for c, sec, com in members:
+            name, svc, _, desc = convert_container(c, sec, stem_to_name)
+            services[name] = svc
+            notes[name] = ([desc] if desc else []) + com
+
+        # Compose-native equivalent of a pod. podman-compose 1.6 adds a per-
+        # container --network and -p even inside a pod, which podman rejects, so
+        # no pod is created. Instead one service owns the network namespace
+        # (pasta, forwarding only the listed host loopback ports, plus the
+        # published port) and the others join it with network_mode: service:,
+        # which keeps the pod's shared 127.0.0.1.
+        required = {d for s in services.values() for d in s.get("depends_on", {})}
+        owners = sorted(required) or sorted(services)
+        if len(owners) != 1:
+            raise ConvertError(
+                f"{pod_file}: cannot pick the service that owns the network "
+                f"namespace from {owners}; extend bin/quadlet-to-compose")
+        owner = owners[0]
+
+        ports = pod.get("PublishPort", [])
+        for p in ports:
+            if not p.startswith("127.0.0.1:"):
+                raise ConvertError(f"{pod_file}: PublishPort={p} lacks the 127.0.0.1: prefix (invariant 3)")
+        if ports:
+            services[owner]["ports"] = list(ports)
+
+        net = first(pod, "Network", pod_file) if "Network" in pod else None
+        if net and net.split(":")[0] == "host":
+            raise ConvertError(f"{pod_file}: host networking in an app pod")
+        for name, svc in services.items():
+            if net:
+                svc["network_mode"] = net if name == owner else f"service:{owner}"
+            if "UserNS" in pod:
+                svc["userns_mode"] = first(pod, "UserNS", pod_file)
+
+        header = [
+            f"GENERATED by bin/quadlet-to-compose from the {pod_name} Quadlets",
+            "(" + ", ".join([pod_file] + [c.name for c, _, _ in members]) + ").",
+            "Do not edit: change the role's templates or host_vars, then `make compose`.",
+            "On quantum the Quadlets deploy this pod (systemd units); this file is a",
+            "readable, diffable, runnable-elsewhere equivalent. Status: UNTESTED on quantum.",
+            "",
+            "Run (rootless, as the stack user, from this directory):",
+            f"  podman-compose -f {pod_name}.yml up -d",
+            "No podman pod is created (x-podman.in_pod: false). The service '" + owner + "' owns the",
+            "network namespace (pasta forwards only the listed host loopback ports in); any other",
+            "service in this file joins it with network_mode: service:, so 127.0.0.1 is shared as",
+            "in the Quadlet pod. If the owner restarts, restart the others: they hold its namespace.",
+            "Secrets are files under ${HOME}/.config/sovereign-stack/credentials,",
+            "never values in this file (invariant 4).",
+        ] + ([""] + ["Pod notes from the Quadlet:"] + [f"  {t}" for t in pcomments] if pcomments else [])
+
+        text = "".join(f"# {h}\n" if h else "#\n" for h in header)
+        text += yaml.safe_dump({"name": pod_name}, sort_keys=False)
+        text += yaml.safe_dump({"x-podman": {"in_pod": False}}, sort_keys=False)
+        text += "services:\n"
+        for name, svc in services.items():
+            text += "".join(f"  # {n}\n" for n in notes[name])
+            body = yaml.safe_dump({name: svc}, sort_keys=False, width=10_000)
+            text += "".join(f"  {l}\n" if l else "\n" for l in body.splitlines())
+        files[out / f"{pod_name}.yml"] = text
+    return files
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("src", type=Path)
+    ap.add_argument("out", type=Path)
+    ap.add_argument("--check", action="store_true", help="diff only; exit 1 if stale")
+    args = ap.parse_args()
+    try:
+        files = convert(args.src, args.out)
+    except ConvertError as e:
+        print(f"quadlet-to-compose: {e}", file=sys.stderr)
+        return 1
+
+    stale = False
+    for path, text in files.items():
+        old = path.read_text() if path.exists() else ""
+        if old == text:
+            print(f"unchanged  {path.name}")
+            continue
+        stale = True
+        if args.check:
+            sys.stdout.writelines(difflib.unified_diff(
+                old.splitlines(True), text.splitlines(True),
+                f"a/{path.name}", f"b/{path.name}"))
+        else:
+            args.out.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            print(f"wrote      {path}")
+    if args.check and stale:
+        print("compose files are stale: run `make compose`", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

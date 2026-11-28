@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# bin/audit — is every step that make applied still what the repo says it is?
+# Called by `make drift` / `make audit`; usable on its own from src/ansible.
+#
+#   bin/audit [--verify] STATE 'STEP|PLAYBOOK [ARGS...]|VERIFY_TAGS' ...
+#
+# Each spec is one make step: its stamp name, the playbook and arguments its
+# converge recipe uses (the Makefile's PLAY_<step>), and the tags that hold its
+# live checks (VFY_<step>, may be empty).
+#
+# For every step with a stamp in STATE/stamps:
+#   drift    the step's own playbook and arguments under --check --diff.
+#            changed=0 is in sync. Anything else is drift, listed per task.
+#   verify   (--verify) only for steps the dry run just found in sync and that
+#            have verify tags: the same playbook, LIVE, limited to those tags.
+#            A drifted step is never run live, so write tasks that a verify tag
+#            pulls in (roles/ollama pull.yml, for one) have nothing to do.
+# Steps without a stamp are reported, not checked. Steps waiting for a reboot
+# are skipped. Stamps are never created, touched or removed.
+#
+# Writes STATE/audit/<time>/: summary.txt, drifted (one step per line, read by
+# `make reconcile`), <step>.drift.log, <step>.verify.log; STATE/audit/latest
+# points at the newest run. Ends with the roles no check reached, and why.
+#
+# Exit codes: 0 every applied step in sync (and verified), 1 drift or failure.
+# Status: UNTESTED on quantum (exercised here against a stub ansible-playbook).
+set -euo pipefail
+
+verify=0
+if [[ ${1:-} == --verify ]]; then verify=1; shift; fi
+state=${1:?state directory}; shift
+(( $# )) || { echo "no steps given" >&2; exit 1; }
+[[ -d playbooks && -d roles ]] || { echo "run from src/ansible" >&2; exit 1; }
+
+stamps=$state/stamps
+run=$state/audit/$(date +%F-%H%M%S)
+mkdir -p "$run"
+ln -sfn "$run" "$state/audit/latest"
+: > "$run/drifted"
+
+# Same credential handling as bin/converge: sudo-rs breaks -K (ansible.cfg).
+sudo -v
+( while sleep 60; do sudo -n -v 2>/dev/null || exit; done ) 2>/dev/null &
+keepalive=$!
+disown "$keepalive"
+trap 'pkill -P $keepalive 2>/dev/null; kill $keepalive 2>/dev/null || true' EXIT
+
+say()   { printf '\n\033[1m[%s]\033[0m %s\n' "$1" "$2"; }
+line()  { printf '  %-16s %s\n' "$1" "$2" | tee -a "$run/summary.txt"; }
+recap() { grep -E '^quantum +:' "$1" | tail -1 || true; }
+field() { sed -nE "s/.* $2=([0-9]+).*/\1/p" <<<"$1"; }
+# Task and handler names that reported a change, once each.
+changed_tasks() {
+  awk '/^(TASK|RUNNING HANDLER) \[/ { t = $0; sub(/^(TASK|RUNNING HANDLER) \[/, "", t); sub(/\] \**$/, "", t) }
+       /^changed: / { print "                   - " t }' "$1" | sort -u
+}
+
+# Roles a playbook runs under the given arguments: its play roles, narrowed by
+# --tags when role-level tags allow it, plus meta/main.yml dependencies.
+roles_of() {
+  python3 - "$@" <<'PY'
+import os, sys, yaml
+pb, args = sys.argv[1], sys.argv[2:]
+want = set()
+for i, a in enumerate(args):
+    if a == "--tags" and i + 1 < len(args):
+        want |= set(args[i + 1].split(","))
+entries = []
+for play in yaml.safe_load(open(pb)) or []:
+    for r in play.get("roles") or []:
+        if isinstance(r, str):
+            entries.append((r, set()))
+        else:
+            entries.append((r.get("role") or r.get("name"), set(r.get("tags") or [])))
+# Task-level tags (inference.yml --tags models) match no role tag: keep all.
+if want and any(t & want for _, t in entries):
+    entries = [e for e in entries if e[1] & want]
+seen = []
+def add(name):
+    if not name or name in seen:
+        return
+    seen.append(name)
+    meta = os.path.join("roles", name, "meta", "main.yml")
+    if os.path.exists(meta):
+        for d in (yaml.safe_load(open(meta)) or {}).get("dependencies") or []:
+            add(d if isinstance(d, str) else d.get("role") or d.get("name"))
+for name, _ in entries:
+    add(name)
+print(" ".join(seen))
+PY
+}
+
+declare -A role_steps=() role_checked=()
+fail=0 mode=drift
+(( verify )) && mode="drift + live verify"
+printf 'Audit (%s) of %s, %s\n\n' "$mode" "$(hostname)" "$(date '+%F %H:%M')" | tee "$run/summary.txt"
+
+for spec in "$@"; do
+  IFS='|' read -r step play vtags <<<"$spec"
+  read -ra args <<<"$play"
+  pb=playbooks/${args[0]}
+  extra=("${args[@]:1}")
+  stamp=$stamps/$step
+
+  roles=$(roles_of "$pb" "${extra[@]}")
+  for ro in $roles; do role_steps[$ro]+="$step "; done
+
+  if [[ -f $stamp.reboot-pending ]]; then line "$step" "skipped: applied, waiting for a reboot"; continue; fi
+  if [[ ! -f $stamp ]]; then line "$step" "not applied (no stamp)"; continue; fi
+  for ro in $roles; do role_checked[$ro]=1; done
+
+  # --- drift: the converge dry run, nothing applied ---------------------------
+  log=$run/$step.drift.log
+  say "$step" "drift: $pb ${extra[*]} --check --diff"
+  rc=0
+  PYTHONUNBUFFERED=1 ansible-playbook "$pb" "${extra[@]}" --check --diff >"$log" 2>&1 || rc=$?
+  rec=$(recap "$log")
+  ch=$(field "$rec" changed)
+  # No recap or no count is a failure, never "in sync" (fail closed).
+  if (( rc != 0 )) || [[ -z $ch ]]; then
+    line "$step" "FAILED: dry run exited $rc (see $log)"; fail=1; continue
+  fi
+  # Inputs edited since the step converged: drift then is (also) the repo's.
+  inputs=("$pb" inventory/host_vars ansible.cfg)
+  for ro in $roles; do inputs+=("roles/$ro"); done
+  newer=$(find "${inputs[@]}" -type f -newer "$stamp" -print -quit 2>/dev/null || true)
+  if (( ch > 0 )); then
+    echo "$step" >>"$run/drifted"; fail=1
+    line "$step" "DRIFT: $ch change(s)${newer:+; repo edited since the stamp (e.g. $newer)}"
+    changed_tasks "$log" | tee -a "$run/summary.txt"
+    continue
+  fi
+  status="in sync (converged $(date -r "$stamp" '+%F %H:%M'))"
+
+  # --- verify: live, verify tags only, in-sync steps only ---------------------
+  if (( verify )) && [[ -n $vtags ]]; then
+    vlog=$run/$step.verify.log
+    say "$step" "verify: $pb ${extra[*]} --tags $vtags"
+    rc=0
+    PYTHONUNBUFFERED=1 ansible-playbook "$pb" "${extra[@]}" --tags "$vtags" >"$vlog" 2>&1 || rc=$?
+    vch=$(field "$(recap "$vlog")" changed)
+    if (( rc != 0 )) || [[ -z $vch ]]; then
+      status="in sync, VERIFY FAILED (see $vlog)"; fail=1
+    else
+      status="in sync, verified [$vtags]"
+      # A verify task that reports a change lacks changed_when, or wrote.
+      if (( vch > 0 )); then
+        status+="; WARNING: $vch task(s) reported changed"
+        line "$step" "$status"; changed_tasks "$vlog" | tee -a "$run/summary.txt"; continue
+      fi
+    fi
+  elif (( verify )); then
+    status+="; no live checks (no verify tags)"
+  fi
+  line "$step" "$status"
+done
+
+# --- coverage: roles no check reached ------------------------------------------
+{
+  echo
+  echo "Roles not checked by this run:"
+  none=1
+  for d in roles/*/; do
+    r=$(basename "$d")
+    [[ -n ${role_checked[$r]:-} ]] && continue
+    none=0
+    if [[ -n ${role_steps[$r]:-} ]]; then
+      printf '  %-18s step(s) not applied: %s\n' "$r" "${role_steps[$r]% }"
+    else
+      printf '  %-18s in no make step\n' "$r"
+    fi
+  done
+  (( none )) && echo "  none"
+  echo
+  echo "Logs: $run"
+  if [[ -s $run/drifted ]]; then
+    echo "Drifted: $(tr '\n' ' ' <"$run/drifted")— 'make reconcile' re-converges them (guarded steps ask)."
+  fi
+} | tee -a "$run/summary.txt"
+
+exit $fail

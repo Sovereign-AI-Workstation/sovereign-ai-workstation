@@ -1,7 +1,8 @@
 node_modules/
-dist/
-build/
-bin/
+src/sovereign-mcp-filesystem/dist/
+src/sovereign-mcp-filesystem/build-test/
+src/sovereign-ai-gateway/gateway
+src/llm-hasher/llm-hasher
 *.test
 coverage/
 .env

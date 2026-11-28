@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# bin/hermes-pin — pins for playbooks/hermes.yml, written to host_vars only
+# while empty. Every lookup goes to GitHub.
+#   1. hermes_commit: tip of NousResearch/hermes-agent main (you confirm)
+#   2. hermes_uv_version/sha256: latest astral-sh/uv release, checked against
+#      the release's own .sha256 file
+#   3. hermes_model: the claude-* model name the gateway forwards (asked once)
+# Re-pin: blank the value in host_vars and run `make hermes`.
+# Status: UNTESTED on quantum.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+hv=inventory/host_vars/quantum.yml
+say() { printf '\n\033[1m[hermes-pin]\033[0m %s\n' "$*"; }
+ask() {
+  local a=''
+  { exec 3<>/dev/tty; } 2>/dev/null || return 1
+  printf '%s [y/N] ' "$1" >&3; read -r a <&3 || a=''; exec 3>&-
+  [[ $a == [yY] ]]
+}
+hv_get() { sed -nE "s/^$1: *\"?([^\"]*)\"?.*/\1/p" "$hv"; }
+hv_set() { python3 - "$hv" "$1" "$2" <<'PY'
+import re,sys; p,k,v=sys.argv[1:]; s=open(p).read()
+s,n=re.subn(rf'^{k}:.*$', f'{k}: "{v}"', s, count=1, flags=re.M); assert n==1, k
+open(p,'w').write(s)
+PY
+}
+gh_api() { curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/$1"; }
+
+if [[ -z $(hv_get hermes_commit) ]]; then
+  j=$(gh_api repos/NousResearch/hermes-agent/commits/main)
+  sha=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["sha"])' <<<"$j")
+  when=$(python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["commit"]["committer"]["date"], d["commit"]["message"].splitlines()[0][:70])' <<<"$j")
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || { say "no commit sha"; exit 1; }
+  echo "  NousResearch/hermes-agent main: $sha"; echo "  $when"
+  if ask "Pin this commit (trust on first use)?"; then hv_set hermes_commit "$sha"; else exit 1; fi
+fi
+
+if [[ -z $(hv_get hermes_uv_sha256) ]]; then
+  tag=$(gh_api repos/astral-sh/uv/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+  [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { say "unexpected uv tag '$tag'"; exit 1; }
+  base="https://github.com/astral-sh/uv/releases/download/$tag/uv-x86_64-unknown-linux-gnu.tar.gz"
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL "$base" -o "$tmp/uv.tgz"; curl -fsSL "$base.sha256" -o "$tmp/uv.sha"
+  want=$(awk '{print $1}' "$tmp/uv.sha"); got=$(sha256sum "$tmp/uv.tgz" | awk '{print $1}')
+  [[ ${#want} == 64 && $want == "$got" ]] || { say "uv checksum mismatch ($want vs $got)"; exit 1; }
+  hv_set hermes_uv_version "$tag"; hv_set hermes_uv_sha256 "$got"; say "uv $tag pinned ($got)"
+fi
+
+if [[ -z $(hv_get hermes_model) ]]; then
+  say "Main model for Hermes. It must be a Claude model ID: Hermes needs >= 64K context and"
+  echo "  the local route serves 32K, so local models are auxiliary only (change record H4)."
+  echo "  Current IDs (platform.claude.com/docs/en/models/overview, 2026-10-15):"
+  echo "    claude-sonnet-5-5   claude-opus-5-5   claude-haiku-5-5   claude-fable-5-1"
+  while :; do
+    read -r -p "model [claude-sonnet-5-5]: " m </dev/tty; m=${m:-claude-sonnet-5-5}
+    [[ $m =~ ^claude-[a-z0-9.-]+$ ]] && break
+    echo "  '$m' is not a claude-* name (the gateway's cloud prefix). Local models such as"
+    echo "  $(hv_get default_chat_model) are set as auxiliary in roles/hermes_agent/defaults."
+  done
+  hv_set hermes_model "$m"
+fi
+say "ok"
