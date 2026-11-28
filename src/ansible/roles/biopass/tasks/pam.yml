@@ -1,0 +1,110 @@
+---
+# Biopass goes in exactly the services listed in biopass_pam_services, and
+# nowhere else. Each line goes immediately before the service's common-auth
+# include — where the password is checked — not before its first auth rule:
+# in /etc/pam.d/sddm that would put it ahead of pam_nologin and the
+# `user != root` guard, and `sufficient` would skip both on a match.
+
+# Only for services in biopass_pam_create_from_other that are absent, after
+# preflight confirmed `other` is the stock fallback. force: false — never
+# overwrites a file that appeared meanwhile.
+- name: Create missing services as the `other` fallback plus Biopass
+  ansible.builtin.copy:
+    dest: "/etc/pam.d/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+    force: false
+    content: |
+      #%PAM-1.0
+      # {{ biopass_pam_created_marker }} — /etc/pam.d/other plus Biopass.
+      # Deleting this file restores the fallback to /etc/pam.d/other.
+      {% if biopass_ir_emitter | bool %}
+      {{ biopass_ir_pam_line }}
+      {% endif %}
+      {{ biopass_pam_line }}
+      {% for line in biopass_pam_other_expected %}
+      {{ line }}
+      {% endfor %}
+  loop: "{{ biopass_pam_missing }}"
+
+# Under --check the created files do not exist yet; their content is the diff
+# above, so the remaining steps skip them.
+- name: Settle which services are on disk to edit
+  ansible.builtin.set_fact:
+    biopass_pam_editable: >-
+      {{ biopass_pam_services | difference(biopass_pam_missing if ansible_check_mode else []) }}
+
+- name: Read each requested PAM service
+  ansible.builtin.slurp:
+    src: "/etc/pam.d/{{ item }}"
+  loop: "{{ biopass_pam_editable }}"
+  register: biopass_pam_files
+
+- name: Assert each requested service includes common-auth
+  ansible.builtin.assert:
+    that: >-
+      (item.content | b64decode)
+      is search('(?m)^\s*(@include\s+common-auth|auth\s+(include|substack)\s+common-auth)(\s|$)')
+    fail_msg: >-
+      /etc/pam.d/{{ item.item }} has no common-auth include, so there is no
+      defined place for Biopass ahead of the password check. Wire it by hand
+      after reading the file, or drop it from biopass_pam_services.
+    quiet: true
+  loop: "{{ biopass_pam_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Add Biopass ahead of the password check
+  ansible.builtin.lineinfile:
+    path: "/etc/pam.d/{{ item }}"
+    regexp: 'libbiopass_pam\.so'
+    line: "{{ biopass_pam_line }}"
+    insertbefore: '^\s*(@include\s+common-auth|auth\s+(include|substack)\s+common-auth)(\s|$)'
+    firstmatch: true
+    backup: true
+  loop: "{{ biopass_pam_editable }}"
+
+# Re-arms the IR emitter right before Biopass opens the IR node. See defaults.
+- name: Add the IR emitter hook ahead of Biopass
+  ansible.builtin.lineinfile:
+    path: "/etc/pam.d/{{ item }}"
+    regexp: 'linux-enable-ir-emitter'
+    line: "{{ biopass_ir_pam_line }}"
+    insertbefore: 'libbiopass_pam\.so'
+    firstmatch: true
+    backup: true
+  loop: "{{ biopass_pam_editable }}"
+  when: biopass_ir_emitter | bool
+
+# Declarative in the other direction too: a line added by hand, or left by an
+# earlier scope, is removed. common-auth is pam-auth-update's and was handled
+# in divert.yml.
+- name: Find PAM services that reference Biopass or its IR hook
+  ansible.builtin.find:
+    paths: /etc/pam.d
+    contains: '.*(libbiopass_pam|linux-enable-ir-emitter).*'
+    file_type: file
+    excludes: ['*~']          # lineinfile's own backups
+  register: biopass_pam_found
+
+- name: Remove Biopass and its IR hook from services outside the declared scope
+  ansible.builtin.lineinfile:
+    path: "{{ item.0 }}"
+    regexp: "{{ item.1 }}"
+    state: absent
+    backup: true
+  loop: >-
+    {{ biopass_pam_found.files | map(attribute='path')
+       | reject('in', biopass_pam_services | map('regex_replace', '^', '/etc/pam.d/') | list)
+       | reject('equalto', '/etc/pam.d/common-auth') | list
+       | product(['libbiopass_pam', 'linux-enable-ir-emitter']) | list }}
+
+- name: Remove the IR hook when the IR emitter is switched off
+  ansible.builtin.lineinfile:
+    path: "/etc/pam.d/{{ item }}"
+    regexp: 'linux-enable-ir-emitter'
+    state: absent
+    backup: true
+  loop: "{{ biopass_pam_editable }}"
+  when: not (biopass_ir_emitter | bool)

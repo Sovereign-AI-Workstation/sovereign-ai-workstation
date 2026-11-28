@@ -1,0 +1,15 @@
+{% set desc = 'Databunker (credential custody)' %}{% set after = [] %}
+{% include 'quadlets/_unit.j2' %}
+[Container]
+ContainerName=sovereign-databunker
+Image=docker.io/securitybunker/databunker:latest
+Network=sovereign-sandbox.network
+PublishPort=127.0.0.1:{{ ports.databunker }}:3000
+Volume=sovereign-databunker-data.volume:/databunker/data
+# DATABUNKER_MASTERKEY only, from its own 0400 credential file, generated once
+# by this role (2026-10-20). Still an environment variable inside the
+# container (Risk Register §6): Databunker takes the key no other way.
+EnvironmentFile={{ boundary_databunker_key_file | expanduser }}
+NoNewPrivileges=true
+PodmanArgs=--memory=512m
+{% include 'quadlets/_tail.j2' %}

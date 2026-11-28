@@ -1,0 +1,313 @@
+---
+# Lemonade Server for image generation. Two phases:
+#   warm-up  a throwaway container WITH egress pulls the model and lets Lemonade
+#            fetch its sd-cpp backend, then renders once; runs only when the
+#            marker for (model, backend, image digest) is missing.
+#   service  the Quadlet, on an Internal=true network, offline and with
+#            executable fetching off. Verified: loopback-only, no egress route,
+#            no cloud-provider key, one image rendered offline.
+# Status: UNTESTED on quantum.
+
+- name: Assert the image is pinned
+  ansible.builtin.assert:
+    that:
+      - lemonade_image_digest is match('^sha256:[0-9a-f]{64}$')
+      - ports.lemonade is defined
+    fail_msg: "lemonade_image_digest is not pinned in host_vars; `make lemonade` pins it in bin/prereqs."
+    quiet: true
+
+- name: Check that the model store's filesystem is mounted
+  # /srv/datalake is an optional mount (workstation-init); never write models
+  # into an empty mountpoint on the root disk.
+  ansible.builtin.command:
+    argv: [findmnt, -n, -o, FSTYPE, --target, "{{ lemonade_root | dirname }}"]
+  register: lemonade_fs
+  changed_when: false
+  check_mode: false
+
+- name: Assert it is the datalake ext4 volume, not /
+  ansible.builtin.assert:
+    that: lemonade_fs.stdout | trim == 'ext4'
+    fail_msg: "{{ lemonade_root | dirname }} is {{ lemonade_fs.stdout | trim | default('not mounted') }}, expected ext4"
+    quiet: true
+
+- name: Check which models Ollama holds in VRAM
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.ollama }}/api/ps"
+    use_proxy: false
+  register: lemonade_ollama_ps
+  check_mode: false
+
+- name: Refuse if Ollama leaves too little VRAM
+  # 20.6 GiB usable (host_vars); the preload pinned with keep_alive -1 holds
+  # ~17 GiB. Free it first: `ollama stop <model>`.
+  vars:
+    _held_gib: "{{ (lemonade_ollama_ps.json.models | default([]) | map(attribute='size_vram') | sum) / 1073741824 }}"
+  ansible.builtin.assert:
+    that: (_held_gib | float) + (lemonade_vram_need_gib | float) <= (gpu_vram_usable_gib | float)
+    fail_msg: >-
+      Ollama holds {{ '%.1f' | format(_held_gib | float) }} GiB of {{ gpu_vram_usable_gib }} GiB usable;
+      Lemonade needs ~{{ lemonade_vram_need_gib }} GiB (estimate). Run `ollama stop
+      {{ lemonade_ollama_ps.json.models | default([]) | map(attribute='name') | join(' ') }}` and re-run.
+    quiet: true
+
+- name: Let the admin user's Quadlets run without a login session
+  ansible.builtin.command:
+    argv: [loginctl, enable-linger, "{{ admin_user }}"]
+    creates: "/var/lib/systemd/linger/{{ admin_user }}"
+
+- name: Create the Lemonade directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+  loop:
+    - "{{ lemonade_root }}"
+    - "{{ lemonade_root }}/huggingface"
+    - "{{ lemonade_root }}/cache"
+    - "{{ lemonade_root }}/llama"
+    - "{{ lemonade_root }}/config"
+
+- name: Create the Quadlet directory
+  become: false
+  ansible.builtin.file:
+    path: ~/.config/containers/systemd
+    state: directory
+    mode: "0700"
+
+- name: Check whether the pinned image is present
+  become: false
+  ansible.builtin.command:
+    argv: [podman, image, exists, "{{ _lemonade_ref }}"]
+  vars:
+    _lemonade_ref: "{{ lemonade_image | regex_replace(':[^:/]+$', '') }}@{{ lemonade_image_digest }}"
+  register: lemonade_image_present
+  changed_when: false
+  failed_when: lemonade_image_present.rc not in [0, 1]
+  check_mode: false
+
+- name: Pull the pinned image
+  become: false
+  ansible.builtin.command:
+    argv: [podman, pull, -q, "{{ lemonade_image | regex_replace(':[^:/]+$', '') }}@{{ lemonade_image_digest }}"]
+  when: lemonade_image_present.rc == 1
+  changed_when: true
+
+- name: Check the warm-up marker
+  ansible.builtin.stat:
+    path: "{{ lemonade_root }}/.warm-{{ lemonade_model }}-{{ lemonade_sdcpp_backend }}-{{ lemonade_image_digest[7:19] }}"
+  register: lemonade_warm
+
+- name: Warm up (with egress) — model and sd-cpp backend
+  when: not lemonade_warm.stat.exists and not ansible_check_mode
+  become: false
+  vars:
+    _lemonade_fetch: true
+    _base: "http://127.0.0.1:{{ ports.lemonade }}/api/v1"
+  block:
+    - name: Stop the service while the warm-up holds the port
+      ansible.builtin.systemd_service:
+        name: lemonade.service
+        scope: user
+        state: stopped
+      failed_when: false
+
+    - name: Write config.json for the warm-up (fetch allowed)
+      ansible.builtin.template:
+        src: config.json.j2
+        dest: "{{ lemonade_root }}/config/config.json"
+        mode: "0600"
+
+    - name: Start the warm-up container (default network, egress allowed)
+      ansible.builtin.command:
+        argv:
+          - podman
+          - run
+          - -d
+          - --rm
+          - --name=lemonade-warmup
+          - --userns=keep-id
+          - --group-add=keep-groups
+          - --device=/dev/kfd
+          - --device=/dev/dri
+          - --security-opt=no-new-privileges
+          - "--publish=127.0.0.1:{{ ports.lemonade }}:{{ lemonade_container_port }}"
+          - "--volume={{ lemonade_root }}/huggingface:/opt/lemonade/.cache/huggingface"
+          - "--volume={{ lemonade_root }}/cache:/opt/lemonade/.cache/lemonade"
+          - "--volume={{ lemonade_root }}/llama:/opt/lemonade/llama"
+          - "--volume={{ lemonade_root }}/config:/opt/lemonade/.config/lemonade"
+          - "{{ lemonade_image | regex_replace(':[^:/]+$', '') }}@{{ lemonade_image_digest }}"
+          - ./lemond
+          - --host
+          - 0.0.0.0
+          - --port
+          - "{{ lemonade_container_port | string }}"
+      changed_when: true
+
+    - name: Wait for the warm-up server
+      ansible.builtin.uri:
+        url: "{{ _base }}/health"
+        use_proxy: false
+      register: lemonade_wu_health
+      retries: 60
+      delay: 5
+      until: lemonade_wu_health.status == 200
+
+    - name: Pull {{ lemonade_model }}
+      ansible.builtin.uri:
+        url: "{{ _base }}/pull"
+        method: POST
+        body_format: json
+        body: {model_name: "{{ lemonade_model }}"}
+        timeout: "{{ lemonade_warmup_timeout }}"
+        use_proxy: false
+
+    - name: Render once, which fetches the sd-cpp backend for {{ lemonade_sdcpp_backend }}
+      ansible.builtin.uri:
+        url: "{{ _base }}/images/generations"
+        method: POST
+        body_format: json
+        body:
+          model: "{{ lemonade_model }}"
+          prompt: "{{ lemonade_smoke_prompt }}"
+          size: "{{ lemonade_smoke_size }}"
+          n: 1
+          response_format: b64_json
+        timeout: "{{ lemonade_warmup_timeout }}"
+        use_proxy: false
+      register: lemonade_wu_image
+
+    - name: Assert the warm-up returned a PNG
+      ansible.builtin.assert:
+        that: lemonade_wu_image.json.data[0].b64_json is match('^iVBORw0KGgo')
+        fail_msg: "No PNG from the warm-up render; see `podman logs lemonade-warmup` before it is removed."
+        quiet: true
+
+    - name: Record the warm-up
+      ansible.builtin.file:
+        path: "{{ lemonade_root }}/.warm-{{ lemonade_model }}-{{ lemonade_sdcpp_backend }}-{{ lemonade_image_digest[7:19] }}"
+        state: touch
+        mode: "0600"
+  rescue:
+    - name: Keep the warm-up log
+      ansible.builtin.command:
+        argv: [podman, logs, --tail, "60", lemonade-warmup]
+      register: lemonade_wu_logs
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with the warm-up log
+      ansible.builtin.fail:
+        msg: "Warm-up failed. Last log lines:\n{{ lemonade_wu_logs.stdout | default('') }}\n{{ lemonade_wu_logs.stderr | default('') }}"
+  always:
+    - name: Remove the warm-up container
+      ansible.builtin.command:
+        argv: [podman, rm, -f, -i, lemonade-warmup]
+      changed_when: false
+
+- name: Write config.json for the service (offline, no executable fetching)
+  become: false
+  vars:
+    _lemonade_fetch: false
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: "{{ lemonade_root }}/config/config.json"
+    mode: "0600"
+  notify: Restart Lemonade
+
+- name: Deploy the Lemonade Quadlets
+  become: false
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "~/.config/containers/systemd/{{ item }}"
+    mode: "0644"
+  loop: [lemonade.network, lemonade.container]
+  notify: [Reload user systemd for Lemonade, Restart Lemonade]
+
+- name: Apply unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Start Lemonade
+  become: false
+  ansible.builtin.systemd_service:
+    name: lemonade.service
+    scope: user
+    state: started
+  when: not ansible_check_mode
+
+- name: Verify
+  when: not ansible_check_mode
+  block:
+    - name: Wait for Lemonade on loopback
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.lemonade }}/api/v1/health"
+        use_proxy: false
+      register: lemonade_health
+      retries: 60
+      delay: 5
+      until: lemonade_health.status == 200
+
+    - name: Assert the published port is loopback-only (invariant 3)
+      ansible.builtin.include_tasks: "{{ role_path }}/../apps_base/tasks/assert_loopback.yml"
+      vars:
+        apps_port: "{{ ports.lemonade }}"
+
+    - name: Read the network and the container's attachments
+      become: false
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      loop:
+        - [podman, network, inspect, "{{ lemonade_network }}"]
+        - [podman, container, inspect, lemonade]
+      register: lemonade_inspect
+      changed_when: false
+
+    - name: Assert no egress route and no cloud-provider key (invariant 1)
+      vars:
+        _net: "{{ lemonade_inspect.results[0].stdout | from_json | first }}"
+        _ctr: "{{ lemonade_inspect.results[1].stdout | from_json | first }}"
+      ansible.builtin.assert:
+        that:
+          - _net.internal | default(false) | bool
+          - _ctr.NetworkSettings.Networks.keys() | list == [lemonade_network]
+          - _ctr.Config.Env | select('match', '^LEMONADE_.*API_KEY=') | list | length == 0
+        fail_msg: >-
+          Lemonade can reach out or carries a cloud key: network internal={{ _net.internal | default('?') }},
+          networks={{ _ctr.NetworkSettings.Networks.keys() | list }}. Stop it: systemctl --user stop lemonade
+        quiet: true
+
+    - name: Render once, offline
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.lemonade }}/api/v1/images/generations"
+        method: POST
+        body_format: json
+        body:
+          model: "{{ lemonade_model }}"
+          prompt: "{{ lemonade_smoke_prompt }}"
+          size: "{{ lemonade_smoke_size }}"
+          n: 1
+          response_format: b64_json
+        timeout: 600
+        use_proxy: false
+      register: lemonade_image
+
+    - name: Assert the render is a PNG
+      ansible.builtin.assert:
+        that: lemonade_image.json.data[0].b64_json is match('^iVBORw0KGgo')
+        fail_msg: "Lemonade answered but returned no PNG"
+        quiet: true
+
+    - name: Show which device sd-cpp used (record it in the Operator Reference)
+      become: false
+      ansible.builtin.shell:
+        cmd: set -o pipefail && podman logs lemonade 2>&1 | grep -iE 'rocm|hip|vulkan|gfx|device|backend' | tail -15
+        executable: /bin/bash
+      register: lemonade_device_log
+      changed_when: false
+      failed_when: false
+
+    - name: Device lines
+      ansible.builtin.debug:
+        var: lemonade_device_log.stdout_lines

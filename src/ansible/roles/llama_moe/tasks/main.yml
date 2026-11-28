@@ -1,0 +1,178 @@
+---
+# roles/llama_moe — Phase 5, 2026-10-16. Status: UNTESTED on quantum.
+- name: Assert the served name is local and the port loopback-only
+  ansible.builtin.assert:
+    that:
+      - ports.llama_moe is defined
+      - ports.llama_moe | int not in [ports.ollama | int, ports.ollama_cpu | default(0) | int]
+      - llama_moe_alias is not match('^(' ~ (ollama_forbidden_name_prefixes | default(['claude-']) | join('|')) ~ ')')
+      - llama_moe_alias is match('^[A-Za-z0-9._-]+$')
+      - llama_moe_model is match('^[A-Za-z0-9._:/-]+$') and '..' not in llama_moe_model
+    fail_msg: >-
+      llama-moe needs its own loopback port and a served name outside the
+      claude-* cloud namespace (the gateway routes on names, Invariant 1).
+    quiet: true
+  tags: [always]
+
+- name: Remove llama-moe
+  when: llama_moe_state == 'absent'
+  block:
+    - name: Stop and disable {{ llama_moe_unit }}
+      ansible.builtin.systemd_service:
+        name: "{{ llama_moe_unit }}"
+        state: stopped
+        enabled: false
+      failed_when: false
+    - name: Remove the unit and the profile file
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/etc/systemd/system/{{ llama_moe_unit }}.service"
+        - "/etc/apparmor.d/{{ llama_moe_apparmor_profile }}"
+    - name: Unload the profile
+      ansible.builtin.command:
+        argv: [apparmor_parser, -R, "{{ llama_moe_apparmor_profile }}"]
+      register: llama_moe_unload
+      changed_when: llama_moe_unload.rc == 0
+      failed_when: false
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+- name: Deploy and verify llama-moe
+  when: llama_moe_state == 'present'
+  block:
+    - name: Check Ollama's bundled llama-server and HIP backend are present
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ llama_moe_ollama_lib }}/llama-server"
+        - "{{ llama_moe_backend_dir }}/libggml-hip.so"
+      register: llama_moe_bins
+
+    - name: Assert the runtime exists
+      ansible.builtin.assert:
+        that: llama_moe_bins.results | map(attribute='stat.exists') | list is all
+        fail_msg: >-
+          Ollama's bundled llama-server or {{ llama_moe_backend_dir }}/libggml-hip.so
+          is missing. An Ollama upgrade may have renamed the backend directory
+          (it was rocm_v7_2 on 0.34.0): check /usr/local/lib/ollama and set
+          llama_moe_backend_dir.
+        quiet: true
+
+    # Same layout as Ollama's own store (roles/ollama/files/ollama-warm).
+    - name: Read the manifest of {{ llama_moe_model }}
+      ansible.builtin.slurp:
+        src: >-
+          {%- set n = llama_moe_model.split(':')[0] -%}
+          {%- set t = llama_moe_model.split(':')[1] if ':' in llama_moe_model else 'latest' -%}
+          {%- set c = n.split('/') | length -%}
+          {{ ollama_models_dir }}/manifests/{{ n if c > 2 else ('registry.ollama.ai/' ~ n if c == 2 else 'registry.ollama.ai/library/' ~ n) }}/{{ t }}
+      register: llama_moe_manifest
+
+    - name: Read the model's architecture from the GPU instance
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama }}/api/show"
+        method: POST
+        body_format: json
+        body: {model: "{{ llama_moe_model }}"}
+      register: llama_moe_show
+      # Read-only POST. uri does not support --check and would be skipped,
+      # leaving nothing to resolve the blob from (plan-llama-moe, 2026-10-16).
+      check_mode: false
+
+    - name: Resolve the blob, layer count and expert count
+      ansible.builtin.set_fact:
+        llama_moe_blob: "{{ ollama_models_dir }}/blobs/{{ _digest | replace(':', '-') }}"
+        llama_moe_layers: "{{ llama_moe_show.json.model_info[_arch ~ '.block_count'] }}"
+        llama_moe_experts: "{{ llama_moe_show.json.model_info[_arch ~ '.expert_count'] | default(0) }}"
+        llama_moe_ncmoe: "{{ llama_moe_n_cpu_moe if llama_moe_n_cpu_moe | string | length > 0 else llama_moe_show.json.model_info[_arch ~ '.block_count'] }}"
+      vars:
+        _arch: "{{ llama_moe_show.json.model_info['general.architecture'] }}"
+        _digest: >-
+          {{ (llama_moe_manifest.content | b64decode | from_json).layers
+             | selectattr('mediaType', 'equalto', 'application/vnd.ollama.image.model')
+             | map(attribute='digest') | first }}
+
+    - name: Check the blob
+      ansible.builtin.stat:
+        path: "{{ llama_moe_blob }}"
+      register: llama_moe_blob_stat
+
+    - name: Assert a MoE model with a readable blob
+      ansible.builtin.assert:
+        that:
+          - llama_moe_blob is match('^' ~ (ollama_models_dir | regex_escape) ~ '/blobs/sha256-[0-9a-f]{64}$')
+          - llama_moe_blob_stat.stat.exists
+          - llama_moe_blob_stat.stat.roth          # read by a DynamicUser
+          - llama_moe_experts | int > 0
+        fail_msg: >-
+          {{ llama_moe_model }}: blob {{ llama_moe_blob }} (exists={{ llama_moe_blob_stat.stat.exists }}),
+          experts={{ llama_moe_experts }}. Expert offload needs a MoE model whose
+          blob is world-readable.
+        quiet: true
+
+    - name: Is llama-moe already running?
+      ansible.builtin.command:
+        argv: [systemctl, is-active, "{{ llama_moe_unit }}"]
+      register: llama_moe_active
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read free VRAM (amdgpu sysfs, bytes)
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; d=$(dirname $(ls /sys/class/drm/card*/device/mem_info_vram_total | head -1));
+          echo $(( $(cat $d/mem_info_vram_total) - $(cat $d/mem_info_vram_used) ))
+      register: llama_moe_vram_free
+      changed_when: false
+      check_mode: false
+      when: llama_moe_active.stdout != 'active'
+
+    - name: Refuse to start without enough free VRAM
+      ansible.builtin.assert:
+        that: (llama_moe_vram_free.stdout | int) >= (llama_moe_vram_needed_gib | float * 1024**3)
+        fail_msg: >-
+          {{ '%.1f' | format(llama_moe_vram_free.stdout | int / 1024**3) }} GiB VRAM free,
+          {{ llama_moe_vram_needed_gib }} GiB needed. Something besides the chat model holds
+          VRAM (LM Studio, ComfyUI, Lemonade, a second Ollama model): free it, then re-run.
+          Starting anyway would push the chat model's layers to the CPU (H14 pattern).
+        quiet: true
+      when: llama_moe_active.stdout != 'active'
+
+    - name: Deploy the AppArmor profile
+      ansible.builtin.template:
+        src: llama-moe.apparmor.j2
+        dest: "/etc/apparmor.d/{{ llama_moe_apparmor_profile }}"
+        owner: root
+        group: root
+        mode: "0644"
+        validate: apparmor_parser -Q -K %s
+      notify: [Reload the llama-moe AppArmor profile, Restart llama-moe]
+
+    - name: Deploy the unit
+      ansible.builtin.template:
+        src: llama-moe.service.j2
+        dest: "/etc/systemd/system/{{ llama_moe_unit }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart llama-moe
+
+    - name: Apply pending changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start {{ llama_moe_unit }}
+      ansible.builtin.systemd_service:
+        name: "{{ llama_moe_unit }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Verify
+      ansible.builtin.import_tasks: verify.yml
+      when: not ansible_check_mode

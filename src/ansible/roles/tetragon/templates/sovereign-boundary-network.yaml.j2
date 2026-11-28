@@ -1,0 +1,37 @@
+# {{ ansible_managed }}
+# Outbound TCP from the boundary. Observe only, never rate-limited: these
+# events are the egress audit trail until the D5 nftables policy exists.
+#   - gateway: every connect (cloud providers are expected, nothing else is)
+#   - llm-hasher: non-loopback connects only. It talks to Presidio and
+#     Databunker on 127.0.0.1; anything else is a finding.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: sovereign-boundary-network
+spec:
+  kprobes:
+  - call: tcp_connect
+    syscall: false
+    args:
+    - index: 0
+      type: sock
+    selectors:
+    - matchBinaries:
+      - operator: In
+        values:
+        - {{ tetragon_gateway_binary }}
+      matchActions:
+      - action: Post
+    - matchBinaries:
+      - operator: In
+        values:
+        - {{ tetragon_hasher_binary }}
+      matchArgs:
+      - index: 0
+        operator: NotDAddr
+        values:
+{% for a in tetragon_loopback %}
+        - "{{ a }}"
+{% endfor %}
+      matchActions:
+      - action: Post

@@ -1,0 +1,23 @@
+---
+- name: Reload udev rules
+  ansible.builtin.command: udevadm control --reload
+  changed_when: true
+  listen: udev-reload
+
+- name: Trigger udev
+  ansible.builtin.command: udevadm trigger
+  changed_when: true
+  listen: udev-reload
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  listen: systemd-reload
+
+# --check never writes the unit or the binary, so there is nothing to restart.
+- name: Restart OpenLinkHub
+  ansible.builtin.systemd_service:
+    name: "{{ openlinkhub_unit_name }}"
+    state: restarted
+  when: not ansible_check_mode
+  listen: restart-openlinkhub

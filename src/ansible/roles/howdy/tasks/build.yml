@@ -1,0 +1,133 @@
+---
+- name: Read the installed build id
+  ansible.builtin.slurp:
+    src: "{{ howdy_build_stamp }}"
+  register: howdy_stamp
+  failed_when: false
+
+- name: Check the PAM module is installed
+  ansible.builtin.stat:
+    path: "{{ howdy_pam_module }}"
+  register: howdy_module_stat
+
+- name: Decide whether to build
+  ansible.builtin.set_fact:
+    howdy_needs_build: >-
+      {{ not howdy_module_stat.stat.exists
+         or ((howdy_stamp.content | default('') | b64decode | trim) != howdy_build_id) }}
+
+# A full commit SHA: git verifies the content against it, so this is a pin.
+- name: Check out the pinned commit
+  ansible.builtin.git:
+    repo: "{{ howdy_repo }}"
+    dest: "{{ howdy_src_dir }}"
+    version: "{{ howdy_version }}"
+    force: true
+  when: howdy_needs_build | bool
+
+- name: Say a build would run
+  ansible.builtin.debug:
+    msg: "CHECK MODE: Howdy {{ howdy_version[:7] }} would be built and installed (meson)."
+  when:
+    - howdy_needs_build | bool
+    - ansible_check_mode
+
+- name: Build and install
+  when:
+    - howdy_needs_build | bool
+    - not ansible_check_mode
+  block:
+    - name: Clear the previous build and stage
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ howdy_build_dir }}"
+        - "{{ howdy_stage_dir }}"
+
+    - name: Configure (meson)
+      ansible.builtin.command:
+        argv: "{{ ['meson', 'setup', howdy_build_dir, howdy_src_dir] + howdy_meson_options }}"
+      changed_when: true
+
+    - name: Compile
+      ansible.builtin.command: meson compile -C {{ howdy_build_dir }}
+      changed_when: true
+
+    # Into a stage, not /: only the files listed below reach the system, and
+    # howdy-gtk does not.
+    - name: Install into the stage
+      ansible.builtin.command: meson install -C {{ howdy_build_dir }} --no-rebuild --destdir {{ howdy_stage_dir }}
+      changed_when: true
+
+    - name: Remove the previous Python sources
+      ansible.builtin.file:
+        path: "{{ howdy_py_dir }}"
+        state: absent
+
+    - name: Create the target directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ howdy_py_dir }}"
+        - "{{ howdy_pam_dir }}"
+        - "{{ howdy_prefix }}/share/man/man1"
+
+    - name: Install the Python sources
+      ansible.builtin.copy:
+        src: "{{ howdy_stage_dir }}{{ howdy_py_dir }}/"
+        dest: "{{ howdy_py_dir }}/"
+        remote_src: true
+        owner: root
+        group: root
+        mode: u=rwX,g=rX,o=rX
+        directory_mode: "0755"
+
+    - name: Install the PAM module, the CLI and the man page
+      ansible.builtin.copy:
+        src: "{{ howdy_stage_dir }}{{ item.src }}"
+        dest: "{{ item.src }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop: "{{ howdy_stage_files }}"
+      loop_control:
+        label: "{{ item.src }}"
+
+    - name: Check whether the stage carries a default config
+      ansible.builtin.stat:
+        path: "{{ howdy_stage_dir }}{{ howdy_config_file }}"
+      register: howdy_stage_config
+
+    - name: Create the config directory
+      ansible.builtin.file:
+        path: "{{ howdy_config_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Seeded once; afterwards config.yml manages it key by key.
+    - name: Seed config.ini from upstream's default
+      ansible.builtin.copy:
+        src: "{{ howdy_stage_dir }}{{ howdy_config_file }}"
+        dest: "{{ howdy_config_file }}"
+        remote_src: true
+        force: false
+        owner: root
+        group: root
+        mode: "0644"
+      when: howdy_stage_config.stat.exists
+
+    - name: Record the build id
+      ansible.builtin.copy:
+        dest: "{{ howdy_build_stamp }}"
+        content: "{{ howdy_build_id }}\n"
+        owner: root
+        group: root
+        mode: "0644"

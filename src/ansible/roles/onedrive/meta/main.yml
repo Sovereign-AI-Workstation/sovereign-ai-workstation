@@ -1,0 +1,8 @@
+---
+galaxy_info:
+  author: valdemar
+  description: OneDrive client (abraunegg/onedrive, OBS package) and OneDriveGUI (pinned AppImage) for admin_user
+  license: proprietary
+  min_ansible_version: "2.15"
+  platforms: [{name: Ubuntu, versions: [all]}]
+dependencies: []

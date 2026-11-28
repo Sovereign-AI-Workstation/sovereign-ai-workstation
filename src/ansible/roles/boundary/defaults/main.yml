@@ -1,0 +1,95 @@
+---
+# The boundary stack as rootless Quadlets of admin_user (decision 2026-10-05,
+# replacing podman-compose). One user unit per service, grouped under
+# sovereign-boundary.target:
+#
+#   systemctl --user start|stop|restart|status sovereign-boundary.target
+#   systemctl --user start|stop|restart|status sovereign-gateway.service
+#
+# src/compose/sovereign-stack.yml stays as the reference definition (and the
+# Docker path); this role is what runs on quantum. Change both together.
+# Status: UNTESTED on quantum.
+
+boundary_quadlet_dir: "~{{ admin_user }}/.config/containers/systemd"
+boundary_user_unit_dir: "~{{ admin_user }}/.config/systemd/user"
+boundary_config_dir: "~{{ admin_user }}/.config/sovereign-boundary"
+boundary_env_file: "~{{ admin_user }}/.config/sovereign-stack/env"
+boundary_credentials_dir: "~{{ admin_user }}/.config/sovereign-stack/credentials"
+# DATABUNKER_MASTERKEY=..., 0400, generated once by this role (2026-10-20).
+# Read by the Databunker Quadlet as its only EnvironmentFile.
+boundary_databunker_key_file: "{{ boundary_credentials_dir }}/databunker.env"
+boundary_target: sovereign-boundary.target
+
+# Same names podman-compose created (project "sovereign"), so the hasher's
+# keys and Databunker's records carry over. The role refuses to run if another
+# volume holding either looks like it exists under a different name.
+boundary_volumes:
+  - {file: sovereign-vault-data, name: sovereign_vault-data, match: vault-data}
+  - {file: sovereign-databunker-data, name: sovereign_databunker-data, match: databunker-data}
+boundary_network_name: sovereign_sandbox
+# No route out and no route to the host: the Structurizr MCP server parses
+# DSL handed to it by the model, and the DSL parser follows `!include` and
+# icon URLs over http(s) (StructurizrDslParser enables Features.HTTP/HTTPS by
+# default; the MCP server only switches off the file system, scripts and
+# plugins). On a routed network that is a fetch primitive for the model,
+# including host.containers.internal. Internal=true closes both.
+boundary_tools_network_name: sovereign_tools
+
+# Structurizr (successor of Structurizr Lite, which is end of life and now
+# exits after a notice) in "local" mode: workspace.dsl / workspace.json in the
+# mounted directory, :8080 inside the container. Pinned by tag and digest
+# (Docker Hub, linux/amd64, 2026-09-19 release; TOFU, read 2026-10-05 from
+# Claude's sandbox, so a successful pull on quantum is a second vantage point).
+boundary_structurizr_image: "docker.io/structurizr/structurizr:2026.09.19@sha256:4cadb3a52ba0dcca28e31ee0d68325d13bc27a90e067b6b793089eab0fa7dfac"
+# Edits the C4 DSL in place (compose default ./workspace).
+boundary_structurizr_workspace: "{{ sovereign_src_root }}/compose/workspace"
+
+# Structurizr MCP server (2026-10-21): DSL validate/parse/inspect and Mermaid
+# and PlantUML export, offered to models as gateway-hosted tools over
+# Streamable HTTP. Pinned by tag and digest (Docker Hub tag list, 2026.04.20 =
+# latest, read 2026-10-21 from Claude's sandbox; TOFU, like Structurizr above).
+# Only these tool groups: the -server-* tools take a server URL from the
+# model, and there is no licensed Structurizr server to talk to.
+boundary_structurizr_mcp_image: "docker.io/structurizr/mcp:2026.04.20@sha256:fc4ef98b7da925d62b08c71a90eb995a527fae30e2c04b39e3041f253c135539"
+boundary_structurizr_mcp_tools: [-dsl, -mermaid, -plantuml]
+# What the gateway must then offer, namespaced. verify_tools.yml fails on any
+# difference, so a new upstream tool is a deliberate decision, not a surprise.
+boundary_structurizr_mcp_expected:
+  - structurizr__validate
+  - structurizr__parse
+  - structurizr__inspect
+  - structurizr__export-mermaid
+  - structurizr__export-plantuml
+  - structurizr__export-c4plantuml
+# The probe image for the no-egress check: the locally built gateway image
+# (alpine, busybox wget), so the check needs no pull.
+boundary_tools_probe_image: "localhost/sovereign-ai-gateway:1.0.0"
+
+# Local images, built from src/ by this role. A build happens when the image is
+# missing or its sovereign.src-sha256 label differs from the source tree.
+# llm-hasher and the gateway are coupled (the streaming window needs the
+# hasher's partial detokenize): when either needs a build, both are rebuilt.
+boundary_builds:
+  - {name: llm-hasher, image: "localhost/llm-hasher:1.0.0", context: llm-hasher, coupled: true}
+  - {name: gateway, image: "localhost/sovereign-ai-gateway:1.0.0", context: sovereign-ai-gateway, coupled: true}
+  - {name: mcp-filesystem, image: "localhost/sovereign-mcp-filesystem:1.0.0", context: sovereign-mcp-filesystem, coupled: false}
+# Excluded from the source hash: build output and dependencies, not inputs.
+boundary_hash_prune: [.git, node_modules, dist, build-test]
+boundary_build_timeout: 1800
+
+# Unit name (without .service), Quadlet template, readiness URL, and the port
+# to assert loopback-only. Order is start order.
+boundary_services:
+  - {unit: sovereign-presidio-analyzer, ready: "http://127.0.0.1:{{ ports.presidio_analyzer }}/health", port: "{{ ports.presidio_analyzer }}"}
+  - {unit: sovereign-presidio-anonymizer, ready: "", port: "{{ ports.presidio_anonymizer }}"}
+  - {unit: sovereign-llm-hasher, ready: "http://127.0.0.1:{{ ports.llm_hasher }}/readyz", port: "{{ ports.llm_hasher }}"}
+  # Before the gateway, which refuses to start until every MCP server answers
+  # (it retries a refused connection for 30 s). No ready URL: "/" redirects
+  # to the hosted docs; the gateway's /readyz and verify_tools cover it.
+  - {unit: sovereign-structurizr-mcp, ready: "", port: "{{ ports.structurizr_mcp }}"}
+  - {unit: sovereign-gateway, ready: "http://127.0.0.1:{{ ports.gateway }}/readyz", port: "{{ ports.gateway }}"}
+  - {unit: sovereign-databunker, ready: "", port: "{{ ports.databunker }}"}
+  - {unit: sovereign-structurizr, ready: "http://127.0.0.1:{{ ports.structurizr }}/", port: "{{ ports.structurizr }}"}
+  - {unit: sovereign-kroki-mermaid, ready: "", port: ""}
+  - {unit: sovereign-kroki, ready: "http://127.0.0.1:{{ ports.kroki }}/health", port: "{{ ports.kroki }}"}
+  - {unit: sovereign-niolesk, ready: "http://127.0.0.1:{{ ports.niolesk }}/", port: "{{ ports.niolesk }}"}

@@ -1,0 +1,9 @@
+---
+galaxy_info:
+  author: Valdemar Lemche
+  license: "proprietary"
+  role_name: llama_moe
+  description: MoE chat model with experts in system RAM, via Ollama's bundled llama-server.
+  min_ansible_version: "2.16"
+dependencies:
+  - role: apparmor_gpu

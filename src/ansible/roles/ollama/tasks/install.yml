@@ -1,0 +1,44 @@
+---
+- name: Check whether Ollama is installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/ollama
+  register: ollama_bin
+
+- name: Find the ROCm runners
+  # The ROCm archive unpacks to lib/ollama/rocm_v<major>_<minor> (rocm_v7_2 on
+  # 0.34.0). Matched by pattern so a ROCm bump does not break the check.
+  ansible.builtin.find:
+    paths: /usr/local/lib/ollama
+    patterns: "rocm_v*"
+    file_type: directory
+  register: ollama_rocm_dirs
+
+# Only on a fresh host, or one missing the ROCm runners. An upgrade is a
+# deliberate, separate change: the model store is shared with Ollama on
+# Windows and the store format has no version marker (Risk Register, version
+# skew). Unpacking needs zstd on the host.
+- name: Download and unpack Ollama with the ROCm runners
+  ansible.builtin.unarchive:
+    src: "{{ ollama_release_base }}/{{ item }}"
+    dest: /usr/local
+    remote_src: true
+  loop: "{{ ollama_archives }}"
+  when: not ollama_bin.stat.exists or ollama_rocm_dirs.matched == 0
+  notify: Restart Ollama
+
+- name: Read the installed version
+  ansible.builtin.command:
+    argv: [/usr/local/bin/ollama, --version]
+  register: ollama_version
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Report a version other than the one these settings were verified against
+  ansible.builtin.debug:
+    msg: >-
+      Installed: {{ ollama_version.stdout | default('unknown') | trim }}.
+      The environment variables in this role were verified against
+      {{ ollama_version_expected }}. Re-check them against
+      `ollama serve --help` before trusting them.
+  when: ollama_version_expected not in (ollama_version.stdout | default(''))

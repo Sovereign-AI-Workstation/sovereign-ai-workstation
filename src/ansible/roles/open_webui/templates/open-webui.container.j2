@@ -1,0 +1,52 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Open WebUI (rootless, behind Caddy at {{ open_webui_url }})
+
+[Container]
+ContainerName=open-webui
+Pod=open-webui.pod
+Image={{ open_webui_image | regex_replace(':[^:/]+$', '') }}@{{ open_webui_image_digest }}
+Volume={{ open_webui_data }}:/app/backend/data
+Volume={{ open_webui_secret_file | expanduser }}:/run/secrets/webui-secret-key:ro
+NoNewPrivileges=true
+# Listens inside the pod; only 127.0.0.1:{{ ports.open_webui }} is published.
+# Not 8080: pasta holds that port in the pod for the gateway forward.
+Environment=HOST=0.0.0.0
+Environment=PORT={{ ports.open_webui }}
+Environment=WEBUI_URL={{ open_webui_url }}
+Environment=WEBUI_SECRET_KEY_FILE=/run/secrets/webui-secret-key
+# Env is authoritative: settings saved in the admin UI do not persist over it.
+Environment=ENABLE_PERSISTENT_CONFIG=false
+Environment=ENABLE_SIGNUP={{ open_webui_enable_signup | string | lower }}
+Environment=DEFAULT_USER_ROLE=pending
+# Chat: the gateway only (invariant 1). The key is a placeholder; the gateway
+# holds the real one.
+Environment=ENABLE_OPENAI_API=true
+Environment=OPENAI_API_BASE_URL={{ apps_gateway_url }}
+Environment=OPENAI_API_KEY=gateway
+# The gateway lists the local Ollama models on /v1/models (gateway_list_local_models),
+# so an empty model_ids shows all of them. A non-empty apps_chat_models is an
+# allowlist, and is the whole picker when gateway listing is off.
+Environment='OPENAI_API_CONFIGS={{ {"0": {"enable": true, "model_ids": apps_chat_models}} | to_json }}'
+Environment=ENABLE_DIRECT_CONNECTIONS=false
+# Embeddings: Ollama directly. Ollama chat routes stay off.
+Environment=ENABLE_OLLAMA_API=false
+Environment=OLLAMA_BASE_URL={{ apps_ollama_url }}
+Environment=RAG_EMBEDDING_ENGINE=ollama
+Environment=RAG_OLLAMA_BASE_URL={{ apps_embedding_url | default(apps_ollama_url) }}
+Environment=RAG_EMBEDDING_MODEL={{ apps_embedding_model }}
+# No outbound calls of its own.
+Environment=OFFLINE_MODE=true
+Environment=ENABLE_COMMUNITY_SHARING=false
+Environment=ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS=false
+Environment=ENABLE_WEB_SEARCH=false
+Environment=ENABLE_IMAGE_GENERATION=false
+Environment=ENABLE_CODE_EXECUTION=false
+Environment=ENABLE_CODE_INTERPRETER=false
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

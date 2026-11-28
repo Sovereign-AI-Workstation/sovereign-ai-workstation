@@ -1,0 +1,20 @@
+---
+galaxy_info:
+  author: Valdemar Lemche
+  license: "proprietary"
+  role_name: ollama
+  description: >-
+    The Ollama inference daemon on quantum: binary, systemd unit, AppArmor
+    profile and derived models with context baked in.
+  min_ansible_version: "2.16"
+# No role dependency on storage_identity. It was one until 2026-10-04, and
+# that made this role unreachable: storage_identity's pre-flight stops every
+# run without -e confirm_apply=true, and with it, rewrites /etc/fstab. A GPU
+# fix to the Ollama unit then required a guarded storage change (H14).
+#
+# The coupling in Invariant 7 only exists when the daemon leaves root. It is
+# enforced where it applies: tasks/main.yml asserts gid={{ quantum_gid }} on
+# /srv/projects whenever ollama_run_unprivileged is true, and fails the play
+# otherwise. Run playbooks/storage.yml first in that case.
+dependencies:
+  - role: apparmor_gpu

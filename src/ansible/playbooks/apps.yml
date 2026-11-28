@@ -1,0 +1,21 @@
+---
+# Knowledge-work apps as rootless Podman pods for admin_user, each published
+# on 127.0.0.1 only and reached through Caddy (TLS, the app's own login):
+#   Open WebUI     https://openwebui.sovereign.local
+#   AnythingLLM    https://anythingllm.sovereign.local
+#   Open Notebook  https://notebook.sovereign.local
+# plus Continue for VS Code and `git ai` (local-model commit messages, user-level). Chat goes through the gateway (invariant 1),
+# embeddings and autocomplete to Ollama directly. Needs perimeter and boundary.
+#
+#   ansible-playbook --check --diff playbooks/apps.yml
+#   ansible-playbook playbooks/apps.yml
+# Status: UNTESTED on quantum.
+- name: Knowledge-work apps
+  hosts: quantum
+  roles:
+    - {role: apps_base, tags: [apps]}
+    - {role: open_webui, tags: [apps, open_webui]}
+    - {role: anythingllm, tags: [apps, anythingllm]}
+    - {role: open_notebook, tags: [apps, open_notebook]}
+    - {role: continue_dev, tags: [apps, continue]}
+    - {role: git_ai, tags: [apps, git_ai]}

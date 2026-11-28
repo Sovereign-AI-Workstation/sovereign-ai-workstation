@@ -1,0 +1,105 @@
+---
+# Order matters under `polkit`: auth_unix_rw is switched to polkit BEFORE the
+# socket is opened to 0666, so there is never a moment where any local user
+# reaches a socket with auth none. Both take effect together in the handler.
+- name: Set auth_unix_rw in libvirtd.conf
+  ansible.builtin.lineinfile:
+    path: /etc/libvirt/libvirtd.conf
+    regexp: '^auth_unix_rw\s*='
+    line: 'auth_unix_rw = "{{ "polkit" if libvirt_access == "polkit" else "none" }}"'
+    create: false
+    backup: true
+  notify: Restart libvirtd
+  when: not (ansible_check_mode and libvirt_missing | length > 0)
+
+- name: Create the libvirtd.socket drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/libvirtd.socket.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: libvirt_access == 'polkit'
+
+- name: Open libvirt-sock to local users (polkit decides) or drop the override
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/libvirtd.socket.d/50-quantum-access.conf
+    content: |
+      # roles/libvirt (libvirt_access: polkit). auth_unix_rw = "polkit" in
+      # /etc/libvirt/libvirtd.conf gates every read-write connection; the
+      # group stays root:libvirt and admin_user stays out of it.
+      [Socket]
+      SocketMode=0666
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart libvirtd
+  when: libvirt_access == 'polkit'
+
+- name: Remove the socket override under group access
+  ansible.builtin.file:
+    path: /etc/systemd/system/libvirtd.socket.d/50-quantum-access.conf
+    state: absent
+  notify: Restart libvirtd
+  when: libvirt_access == 'group'
+
+- name: Read the libvirt group
+  ansible.builtin.getent:
+    database: group
+    key: libvirt
+    fail_key: false
+  check_mode: false
+
+- name: Record libvirt group members
+  ansible.builtin.set_fact:
+    libvirt_group_members: >-
+      {{ ((ansible_facts.getent_group | default({}, true)).libvirt | default(['', '', ''], true))[2]
+         | default('', true) | split(',') | reject('equalto', '') | list }}
+
+- name: Take admin_user out of the libvirt group (the package adds every sudo member)
+  ansible.builtin.command:
+    argv: [gpasswd, -d, "{{ admin_user }}", libvirt]
+  when: libvirt_access == 'polkit' and admin_user in libvirt_group_members
+  changed_when: true
+
+- name: Put admin_user in the libvirt group
+  ansible.builtin.user:
+    name: "{{ admin_user }}"
+    groups: [libvirt]
+    append: true
+  when: libvirt_access == 'group'
+
+- name: Mask remote-access sockets
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    masked: true
+    enabled: false
+    state: stopped
+  loop: "{{ libvirt_masked_units }}"
+  when: not (ansible_check_mode and libvirt_missing | length > 0)
+
+- name: Set host-shutdown behaviour for guests
+  ansible.builtin.lineinfile:
+    path: /etc/default/libvirt-guests
+    regexp: '^#?\s*{{ item.key }}='
+    line: "{{ item.key }}={{ item.value }}"
+    create: false
+  loop: "{{ libvirt_guests | dict2items }}"
+  loop_control: {label: "{{ item.key }}={{ item.value }}"}
+  when: not (ansible_check_mode and libvirt_missing | length > 0)
+
+- name: Enable and start the log daemon and libvirtd sockets
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop: [virtlogd.socket, libvirtd.socket, libvirtd-ro.socket, libvirtd-admin.socket]
+  when: not (ansible_check_mode and libvirt_missing | length > 0)
+
+- name: Enable libvirtd and libvirt-guests (pool autostart at boot, guest shutdown at host shutdown)
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+  loop: [libvirtd.service, libvirt-guests.service]
+  when: not (ansible_check_mode and libvirt_missing | length > 0)

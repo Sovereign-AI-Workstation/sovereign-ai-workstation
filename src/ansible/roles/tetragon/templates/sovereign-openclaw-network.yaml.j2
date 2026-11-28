@@ -1,0 +1,61 @@
+# {{ ansible_managed }}
+# Outbound TCP from OpenClaw's pinned Node (gateway, workers, openclaw-ctl).
+# ADR-0001 A3. The unit's IPAddressDeny= already drops everything that is not
+# loopback, in the kernel; this policy covers what IPAddressDeny cannot see,
+# the destination PORT on loopback:
+#   - loopback, port not in {{ tetragon_openclaw_allowed_ports | join(', ') }}: {{ 'KILLED (Sigkill)' if tetragon_enforce_openclaw_loopback_ports | bool else 'observed only' }}.
+#     Nothing else on loopback is OpenClaw's business: not the gateway :{{ ports.gateway }},
+#     not llm-hasher :{{ ports.llm_hasher }}, not Caddy's admin API :{{ ports.caddy_admin }}.
+#   - non-loopback: observed only. The connect fails with EPERM under
+#     IPAddressDeny; killing here would kill the gateway on its hardcoded
+#     ClawHub catalog fetch (ADR-0001 E2), which the fence already drops.
+# Status: UNTESTED. Two matchArgs on the same sock argument (address AND port)
+# have not been loaded on this kernel; tasks/verify.yml fails the step if the
+# policy does not reach `enabled`.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: sovereign-openclaw-network
+spec:
+  kprobes:
+  - call: tcp_connect
+    syscall: false
+    args:
+    - index: 0
+      type: sock
+    selectors:
+    - matchBinaries:
+      - operator: In
+        values:
+        - {{ tetragon_openclaw_node }}
+      matchArgs:
+      - index: 0
+        operator: DAddr
+        values:
+{% for a in tetragon_loopback %}
+        - "{{ a }}"
+{% endfor %}
+      - index: 0
+        operator: NotDPort
+        values:
+{% for p in tetragon_openclaw_allowed_ports %}
+        - "{{ p }}"
+{% endfor %}
+      matchActions:
+      - action: Post
+{% if tetragon_enforce_openclaw_loopback_ports | bool %}
+      - action: Sigkill
+{% endif %}
+    - matchBinaries:
+      - operator: In
+        values:
+        - {{ tetragon_openclaw_node }}
+      matchArgs:
+      - index: 0
+        operator: NotDAddr
+        values:
+{% for a in tetragon_loopback %}
+        - "{{ a }}"
+{% endfor %}
+      matchActions:
+      - action: Post

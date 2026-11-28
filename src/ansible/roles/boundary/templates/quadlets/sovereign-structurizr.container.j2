@@ -1,0 +1,31 @@
+{% set desc = 'Structurizr local (C4 workspace)' %}{% set after = [] %}
+{% include 'quadlets/_unit.j2' %}
+[Container]
+ContainerName=sovereign-structurizr
+# structurizr/lite is end of life: the current image prints a migration notice
+# and exits within milliseconds (live 2026-10-05, start-limit-hit). Its
+# successor runs the same workspace directory in "local" mode on :8080.
+Image={{ boundary_structurizr_image }}
+Exec=local
+# Re-render when the DSL changes on disk (edited in VS Code or Obsidian).
+Environment=STRUCTURIZR_AUTOREFRESHINTERVAL=2000
+# Caddy terminates TLS and proxies plain HTTP; without this Spring builds
+# redirects from the inner request (http://modeling.sovereign.local/workspace/1),
+# and Caddy has no :80, so the browser fails (live 2026-10-21). 'framework', not
+# 'native': native trusts only proxies whose source address matches its
+# internal list, and rootlessport's source address is not pinned down.
+Environment=SERVER_FORWARDHEADERSSTRATEGY=framework
+Network=sovereign-sandbox.network
+# The image runs as a non-root user, which rootless Podman maps to a sub-UID
+# that cannot write the workspace (owned by uid {{ admin_uid }}): "Data directory
+# /usr/local/structurizr is not writable", exit 1 (live 2026-10-05, then on the
+# ntfs3 vault; still needed after the reinstall). keep-id plus an explicit
+# user makes the process the host user inside the container.
+UserNS=keep-id
+User={{ admin_uid }}:{{ admin_gid | default(admin_uid) }}
+# 8090, not 8080: the gateway owns 8080.
+PublishPort=127.0.0.1:{{ ports.structurizr }}:8080
+Volume={{ boundary_structurizr_workspace }}:/usr/local/structurizr:rw
+NoNewPrivileges=true
+PodmanArgs=--memory=1g
+{% include 'quadlets/_tail.j2' %}

@@ -1,0 +1,73 @@
+---
+- name: Assert the pins are set (ADR-0001 A1)
+  ansible.builtin.assert:
+    that:
+      - openclaw_node_version | length > 0
+      - openclaw_node_sha256 | length == 64
+      - openclaw_version | length > 0
+    fail_msg: >-
+      openclaw_node_version, openclaw_node_sha256 and openclaw_version must be set in
+      inventory/host_vars/quantum.yml. Node and OpenClaw are installed outside apt's
+      signature chain and are never fetched unpinned.
+    quiet: true
+
+- name: Assert the Node version satisfies OpenClaw's engines (>=24.16 <25 or >=26.1)
+  ansible.builtin.assert:
+    that: >-
+      (openclaw_node_version is version('24.16.0', '>=') and openclaw_node_version is version('25.0.0', '<'))
+      or openclaw_node_version is version('26.1.0', '>=')
+    fail_msg: "Node {{ openclaw_node_version }} does not satisfy OpenClaw's engines field."
+    quiet: true
+
+- name: Assert the lockfile pins the declared OpenClaw version
+  ansible.builtin.assert:
+    that:
+      - _lock.packages['node_modules/openclaw'].version == openclaw_version
+      - (_pkg.dependencies.openclaw) == openclaw_version
+    fail_msg: >-
+      files/package.json / package-lock.json pin OpenClaw
+      {{ _lock.packages['node_modules/openclaw'].version | default('?') }}, host_vars says
+      {{ openclaw_version }}. Regenerate the lockfile (see defaults/main.yml) or fix host_vars.
+    quiet: true
+  vars:
+    _lock: "{{ lookup('ansible.builtin.file', role_path ~ '/files/package-lock.json') | from_json }}"
+    _pkg: "{{ lookup('ansible.builtin.file', role_path ~ '/files/package.json') | from_json }}"
+
+- name: Assert the agent's model is not in the cloud namespace (Invariant 1, A4)
+  ansible.builtin.assert:
+    that:
+      - not (openclaw_model is match('^claude-'))
+      - openclaw_config.models.providers.keys() | list == ['ollama']
+      - openclaw_config.models.providers.ollama.baseUrl is match('^http://127\.0\.0\.1:')
+      - openclaw_config.models.mode == 'replace'
+    fail_msg: >-
+      ADR-0001 A4/A5: OpenClaw talks to Ollama on loopback only, with no other provider,
+      until the §4.1 classification policy exists.
+    quiet: true
+
+- name: Assert the gateway stays on loopback (Invariant 3, A10)
+  ansible.builtin.assert:
+    that:
+      - openclaw_config.gateway.bind == 'loopback'
+      - openclaw_ip_allow | reject('match', '^(127\.|::1/)') | list | length == 0
+    fail_msg: "ADR-0001 A3/A10: bind must be loopback and IPAddressAllow loopback-only."
+    quiet: true
+
+- name: Assert every automation is in the managed namespace and has no shell tools
+  ansible.builtin.assert:
+    that:
+      - item.name is match('^quantum-')
+      - (item.tools | default([])) | intersect(['exec', 'process', 'bash', 'apply_patch', 'code_execution']) | length == 0
+    fail_msg: "Automation {{ item.name }}: names start with quantum-, and shell tools are denied (A6)."
+    quiet: true
+  loop: "{{ openclaw_automations }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Assert every enabled automation is declared
+  ansible.builtin.assert:
+    that: openclaw_automations_enabled | difference(openclaw_automations | map(attribute='name')) | length == 0
+    fail_msg: >-
+      openclaw_automations_enabled names jobs that are not declared:
+      {{ openclaw_automations_enabled | difference(openclaw_automations | map(attribute='name')) }}
+    quiet: true

@@ -1,0 +1,27 @@
+# {{ ansible_managed }}
+# Rendered by roles/ollama. Do not edit on the host.
+[Unit]
+Description=Load the configured model into Ollama at start-up
+After=ollama.service
+# Restarting or stopping ollama.service restarts/stops this one; starting
+# ollama.service pulls it in (WantedBy=ollama.service below).
+PartOf=ollama.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/default/ollama
+ExecStart=/usr/local/libexec/ollama-preload
+TimeoutStartSec=infinity
+# Talks to loopback only.
+DynamicUser=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=ollama.service

@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# git-ai-commit — draft a commit message for the staged diff with a LOCAL model (Ollama).
+#
+# Usage: git ai [-m MODEL] [-n] [-y] [-- <git commit args>]
+#   -m MODEL  override model (default: git config ai.model)
+#   -n        dry run: print the message, do not commit
+#   -y        commit without opening the editor
+#   anything else is passed to `git commit` (e.g. --amend, -s, --no-verify)
+#
+# Config (git config --global ...):
+#   ai.model     Ollama model tag, e.g. qwen2.5-coder:14b      (required)
+#   ai.endpoint  default http://127.0.0.1:11434                 (loopback only)
+#   ai.maxChars  diff characters sent to the model, default 24000
+#   ai.numCtx    context window, default 16384
+#
+# Guarantees: the diff never leaves the host. Non-loopback endpoints and
+# Ollama ":cloud" models are refused. On any failure nothing is committed.
+set -euo pipefail
+
+die() { printf 'git-ai-commit: %s\n' "$*" >&2; exit 1; }
+for b in git curl jq; do command -v "$b" >/dev/null || die "missing dependency: $b"; done
+
+model=$(git config --get ai.model || true)
+endpoint=$(git config --get ai.endpoint || echo http://127.0.0.1:11434)
+max_chars=$(git config --get ai.maxChars || echo 24000)
+num_ctx=$(git config --get ai.numCtx || echo 16384)
+dry=0; edit=1; passthru=()
+
+while (($#)); do
+  case $1 in
+    -m) model=${2:?-m needs a model}; shift 2 ;;
+    -n) dry=1; shift ;;
+    -y) edit=0; shift ;;
+    --) shift; passthru+=("$@"); break ;;
+    *)  passthru+=("$1"); shift ;;
+  esac
+done
+
+# --- egress guard -----------------------------------------------------------
+host=$(sed -E 's#^[a-z]+://(\[[^]]+\]|[^:/]+).*#\1#' <<<"$endpoint")
+case $host in 127.0.0.1|localhost|'[::1]') ;; *) die "endpoint '$endpoint' is not loopback; refusing" ;; esac
+curl_l=(curl -fsS --noproxy '*' --connect-timeout 3)
+
+if [[ -z $model ]]; then
+  avail=$("${curl_l[@]}" "$endpoint/api/tags" 2>/dev/null | jq -r '.models[].name' | grep -vi cloud || true)
+  die "no model set. Run: git config --global ai.model <tag>${avail:+$'\n'available:$'\n'$avail}"
+fi
+[[ $model == *cloud* ]] && die "model '$model' is an Ollama cloud model (runs off-host); refusing"
+
+# --- collect context ---------------------------------------------------------
+git rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository"
+git diff --cached --quiet && die "nothing staged (git add first)"
+
+excl=(':(exclude)*.lock' ':(exclude)package-lock.json' ':(exclude)*.min.*' ':(exclude)*.svg')
+stat=$(git diff --cached --stat --no-color)
+diff=$(git diff --cached --no-color --no-ext-diff -U3 -- . "${excl[@]}")
+if ((${#diff} > max_chars)); then
+  diff="${diff:0:max_chars}"$'\n[... diff truncated ...]'
+fi
+recent=$(git log -n 10 --format='%s' 2>/dev/null || true)
+branch=$(git symbolic-ref --short -q HEAD || echo detached)
+
+system='You write git commit messages. Output ONLY the message, no preamble, no code fences.
+Format: a subject line in imperative mood, max 72 characters, no trailing period;
+then a blank line; then a body wrapped at 72 columns explaining WHAT changed and WHY,
+as short paragraphs or "- " bullets. Omit the body for trivial changes.
+If the recent subjects use a convention (e.g. Conventional Commits "type(scope): ..."),
+follow it; otherwise do not invent one. Do not mention file stats or line counts.
+Never invent motivation that the diff does not support.'
+
+user="Branch: $branch
+
+Recent commit subjects (style reference):
+${recent:-<none>}
+
+Files changed:
+$stat
+
+Staged diff:
+$diff"
+
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+printf '%s' "$system" >"$tmp/sys"; printf '%s' "$user" >"$tmp/usr"
+
+payload() { # $1 = include think:false (1/0)
+  jq -n --arg m "$model" --rawfile s "$tmp/sys" --rawfile u "$tmp/usr" \
+        --argjson ctx "$num_ctx" --argjson think "$1" '
+    {model:$m, stream:false, keep_alive:"10m",
+     options:{temperature:0.2, num_ctx:$ctx},
+     messages:[{role:"system",content:$s},{role:"user",content:$u}]}
+    + (if $think==1 then {think:false} else {} end)'
+}
+call() { # $1 = think flag; sets $code and $resp, never exits
+  local out
+  out=$(payload "$1" | "${curl_l[@]/-fsS/-sS}" --max-time 300 -H 'Content-Type: application/json' \
+          -d @- -w '\n%{http_code}' "$endpoint/api/chat" 2>&1) || { code=000; resp=${out%$'\n'*}; return; }
+  code=${out##*$'\n'}; resp=${out%$'\n'*}
+}
+
+printf 'git-ai-commit: asking %s ...\n' "$model" >&2
+call 1
+# older Ollama / non-thinking models may reject the "think" field: retry once without it
+if [[ $code == 400 && $resp == *think* ]]; then call 0; fi
+if [[ $code != 200 ]]; then
+  err=$(jq -r '.error // empty' <<<"$resp" 2>/dev/null || true)
+  if [[ $code == 404 ]]; then
+    avail=$("${curl_l[@]}" "$endpoint/api/tags" 2>/dev/null | jq -r '.models[].name' | grep -vi cloud || true)
+    die "HTTP 404: ${err:-not found} (model '$model' not pulled, or :11434 is not Ollama)${avail:+$'\n'available:$'\n'$avail}"
+  fi
+  die "HTTP $code: ${err:-$resp}"
+fi
+
+msg=$(jq -r '.message.content // empty' <<<"$resp") || die "unparseable response"
+# strip reasoning blocks and stray fences, trim leading/trailing blank lines
+msg=$(perl -0pe 's/<think>.*?<\/think>//gs; s/^\s*```[a-z]*\n//; s/\n```\s*$//; s/^\s+//; s/\s+$//' <<<"$msg")
+[[ -n $msg ]] || die "model returned an empty message"
+
+if ((dry)); then printf '%s\n' "$msg"; exit 0; fi
+
+msgfile="$(git rev-parse --git-dir)/AI_COMMIT_EDITMSG"
+printf '%s\n' "$msg" >"$msgfile"
+if ((edit)); then exec git commit -e -F "$msgfile" "${passthru[@]}"
+else              exec git commit    -F "$msgfile" "${passthru[@]}"; fi

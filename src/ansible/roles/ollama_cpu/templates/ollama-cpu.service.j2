@@ -1,0 +1,61 @@
+# {{ ansible_managed }}
+# Rendered by roles/ollama_cpu. Do not edit on the host.
+# CPU-only, read-only second Ollama instance (embeddings, autocomplete).
+[Unit]
+Description=Ollama, CPU-only instance on 127.0.0.1:{{ ports.ollama_cpu }} (no GPU, read-only store)
+RequiresMountsFor={{ ollama_models_dir }}
+# Start after the GPU instance so its preload is not competing for disk.
+After=ollama.service
+
+[Service]
+Type=simple
+{% for k, v in ollama_cpu_env.items() %}
+Environment="{{ k }}={{ v }}"
+{% endfor %}
+ExecStart=/usr/local/bin/ollama serve
+AppArmorProfile={{ ollama_cpu_apparmor_profile }}
+
+# --- No GPU, by construction. PrivateDevices gives the unit a minimal /dev
+# without /dev/kfd or /dev/dri, and closes the device cgroup.
+PrivateDevices=yes
+
+# --- No root. The store is world-readable; this instance never writes it.
+DynamicUser=yes
+StateDirectory={{ ollama_cpu_state_dir | basename }}
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths={{ ollama_models_dir }}
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+# --- Loopback only, both directions (it never pulls).
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+# --- CPU and RAM budget. Pinned to six physical cores (both hardware threads
+# each); Ollama runs one thread per physical core it counts.
+{% if ollama_cpu_allowed_cpus | length > 0 %}
+AllowedCPUs={{ ollama_cpu_allowed_cpus }}
+{% endif %}
+{% if ollama_cpu_quota_percent | string | length > 0 %}
+CPUQuota={{ ollama_cpu_quota_percent }}%
+{% endif %}
+MemoryHigh={{ ollama_cpu_memory_high }}
+MemoryMax={{ ollama_cpu_memory_max }}
+
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

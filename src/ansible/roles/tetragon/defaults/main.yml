@@ -1,0 +1,54 @@
+---
+# Tetragon as a systemd service, from the release tarball
+# (tetragon.io/docs/installation/package, read 2026-10-04: v1.7.0 documented,
+# v1.7.1 released 2026-08-25). Kernel 7.0 support is not stated upstream;
+# the role's verify step is the evidence.
+tetragon_version: "1.7.1"
+tetragon_url: "https://github.com/cilium/tetragon/releases/download/v{{ tetragon_version }}/tetragon-v{{ tetragon_version }}-amd64.tar.gz"
+# Required. Take it from the release's checksum asset and pin it here;
+# empty fails the role. Tetragon is a root eBPF agent that can kill
+# processes: it is not installed from an unpinned download.
+tetragon_sha256: ""
+tetragon_allow_upgrade: false     # guarded, as for Ollama and ROCm
+
+# --- Daemon options: one file per option in /etc/tetragon/tetragon.conf.d ----
+tetragon_options:
+  export-filename: /var/log/tetragon/tetragon.log
+  export-file-max-size-mb: "50"
+  export-file-max-backups: "10"     # 500 MB ceiling on the root disk
+  export-file-compress: "true"
+  tracing-policy-dir: /etc/tetragon/tetragon.tp.d
+  enable-process-cred: "true"
+  server-address: unix:///var/run/tetragon/tetragon.sock   # no TCP listener
+  metrics-server: "127.0.0.1:{{ ports.tetragon_metrics }}"   # Prometheus (roles/monitoring_stack); loopback only
+
+# --- Policies ------------------------------------------------------------------
+# Paths as each process sees them. The gateway and llm-hasher run in rootless
+# Podman, so these are the in-image paths from their Dockerfiles.
+tetragon_ollama_daemon: /usr/local/bin/ollama
+tetragon_ollama_runner: /usr/local/lib/ollama/llama-server
+tetragon_gateway_binary: /usr/local/bin/gateway
+tetragon_hasher_binary: /usr/local/bin/llm-hasher
+tetragon_loopback: ["127.0.0.0/8", "::1"]
+
+# The one enforcement policy: llama-server is started with --offline and has
+# no reason to open a non-loopback TCP connection. If it does, it is killed
+# in the kernel before the connection completes. Fail closed: Ollama then
+# reports a runner error. false turns the policy into observe-only.
+tetragon_enforce_runner_loopback: true
+
+# Rendered from templates/<name>.yaml.j2. Metadata names match the file names.
+tetragon_policies: >-
+  {{ ['sovereign-ollama-files', 'sovereign-ollama-network', 'sovereign-boundary-network']
+     + (['sovereign-openclaw-network'] if (openclaw_node_version | default('')) | length > 0 else []) }}
+
+# --- OpenClaw (ADR-0001 A3) -----------------------------------------------------
+# The pinned Node as Tetragon sees it: the resolved path, not the
+# /opt/openclaw/node symlink. Derived from the host_vars pin, so a Node bump
+# re-renders this policy (and re-runs the guarded tetragon step).
+tetragon_openclaw_node: "/opt/openclaw/node-v{{ openclaw_node_version | default('') }}-linux-x64/bin/node"
+# Loopback ports OpenClaw may connect to: Ollama, and its own gateway (the CLI).
+tetragon_openclaw_allowed_ports: ["{{ ports.ollama }}", "{{ ports.openclaw }}"]
+# Kill an OpenClaw process that connects to any other loopback port. false =
+# observe only.
+tetragon_enforce_openclaw_loopback_ports: true

@@ -1,0 +1,90 @@
+---
+- name: Install the base utilities
+  ansible.builtin.apt:
+    name: "{{ common_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Remove auditd
+  # Decision 2026-10-05. It was pulled in by an earlier version of this role
+  # and never declared afterwards. AppArmor denials go back to the kernel log,
+  # which rate-limits them; the method that found every gap on this host was
+  # `strace -f -Z` on the confined process, not the audit log. Tetragon covers
+  # the observe-side role.
+  ansible.builtin.apt:
+    name: auditd
+    state: absent
+    purge: true
+
+- name: Create the ext4 service directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop: "{{ common_directories }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+# Writing into an unmounted /srv/projects would put the link targets on the OS
+# NVMe underneath the mountpoint, where the next mount shadows them.
+- name: Confirm /srv/projects is mounted before writing into it
+  ansible.builtin.assert:
+    that:
+      - ansible_mounts | selectattr('mount', 'equalto', '/srv/projects') | list | length == 1
+    fail_msg: >-
+      /srv/projects is not mounted. Refusing to create the link targets, which
+      would land on the OS NVMe and be shadowed at next mount.
+    quiet: true
+
+# /srv/projects is ext4 on vg_nvme since 18 Oct (no longer ntfs3), so the
+# target gets a real owner. second-brain is no longer here: it is a real
+# directory in the home (decided 18 Oct, reinstall runbook 9.4), not a link.
+- name: Create the shared workspace link targets
+  ansible.builtin.file:
+    path: "/srv/projects/{{ item }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0755"
+  loop: [workspace]
+  register: common_link_targets
+
+- name: Link the working trees into the admin user's home
+  # force and follow are both deliberately false. force: true created a dangling
+  # ~/workspace on 2026-10-03, because state=link with force accepts a src that
+  # does not exist; without it a missing target fails the run and names itself.
+  # follow: false stops the module applying attributes through the link, which
+  # is what emitted the non-existent-target warning.
+  become: false
+  ansible.builtin.file:
+    src: "/srv/projects/{{ item }}"
+    dest: "~/{{ item }}"
+    state: link
+    force: false
+    follow: false
+  loop: [workspace]
+  # In --check a target the task above "would create" does not exist yet, and
+  # force: false then fails the dry run. The real run creates it first.
+  when: >-
+    not ansible_check_mode or not
+    (common_link_targets.results | selectattr('item', 'equalto', item) | map(attribute='changed') | first)
+
+# ~/second-brain was a symlink into /srv/projects until 18 Oct. A leftover link
+# would point at a directory that no longer exists; the real one is in ~.
+- name: Assert ~/second-brain is a real directory, not the old symlink
+  become: false
+  ansible.builtin.stat:
+    path: "~/second-brain"
+  register: common_second_brain
+
+- name: Refuse a symlinked ~/second-brain
+  ansible.builtin.assert:
+    that: not (common_second_brain.stat.islnk | default(false))
+    fail_msg: >-
+      ~/second-brain is a symlink (the pre-18-Oct layout). The vault notes now live
+      in a real ~/second-brain directory (reinstall runbook 9.4). Remove the link
+      and restore the directory before running this role.
+    quiet: true

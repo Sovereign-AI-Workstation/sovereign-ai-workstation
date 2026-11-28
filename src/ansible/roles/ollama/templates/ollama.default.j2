@@ -1,0 +1,49 @@
+# {{ ansible_managed }}
+# /etc/default/ollama — read by ollama.service (EnvironmentFile=) and
+# ollama-preload.service. Format: KEY=value, one per line, no quotes, no export.
+# NO SECRETS in this file (Invariant 4); it is world-readable.
+#
+# Deployed by roles/ollama with force=false: edits made here survive `make`.
+# The play asserts OLLAMA_HOST's port equals ports.ollama and OLLAMA_MODELS
+# equals ollama_models_dir, and fails if they drift. Changing the port is a
+# coupled change (Caddy upstream, gateway LOCAL_BASE_URL, apps, verify scripts).
+#
+# Apply an edit:  sudo systemctl restart ollama   (unloads every model)
+
+# --- Listener. ollama-env-check REFUSES to start the daemon unless this is
+# 127.0.0.1:PORT or [::1]:PORT (Invariant 3). Port is mandatory.
+OLLAMA_HOST={{ ollama_env.OLLAMA_HOST }}
+
+# --- Model store (ntfs3 mount; the unit has RequiresMountsFor= on it).
+OLLAMA_MODELS={{ ollama_env.OLLAMA_MODELS }}
+
+# --- Memory/throughput. Verified against envconfig 2026-09-27; re-check
+# with `ollama serve --help` after any Ollama upgrade.
+OLLAMA_FLASH_ATTENTION={{ ollama_env.OLLAMA_FLASH_ATTENTION }}
+OLLAMA_KV_CACHE_TYPE={{ ollama_env.OLLAMA_KV_CACHE_TYPE }}
+OLLAMA_MAX_LOADED_MODELS={{ ollama_env.OLLAMA_MAX_LOADED_MODELS }}
+
+# --- Default context length for requests that do not set num_ctx. Models
+# with num_ctx baked into their Modelfile (the *-32k, *-64k, *-8k derived
+# models) ignore it. Budget KV against ~20.6 GiB usable VRAM, not 24.
+# Unset = Ollama's own default for the installed version.
+#OLLAMA_CONTEXT_LENGTH=32768
+
+# --- How long an idle model stays loaded (Ollama default 5m). Managed: the
+# role keeps this line equal to host_vars. -1 because a request without
+# keep_alive resets the model's expiry to this value, which unpinned the
+# preloaded model after its first use (2026-10-16).
+OLLAMA_KEEP_ALIVE={{ ollama_env.OLLAMA_KEEP_ALIVE }}
+
+# --- Model to load when the daemon starts (read by ollama-preload.service,
+# not by Ollama). Empty = load nothing. Must already be in the store: the
+# unit never pulls. Never a claude-* name (CLOUD_MODEL_PREFIXES).
+OLLAMA_PRELOAD_MODEL={{ ollama_preload_model }}
+# num_ctx for the preload request. Empty = the model's own / server default.
+# A client that later asks for a different num_ctx forces a reload, so keep
+# this equal to what the model's Modelfile bakes in.
+OLLAMA_PRELOAD_NUM_CTX={{ ollama_preload_num_ctx }}
+# -1 = pin until evicted for space; or a duration such as 24h.
+OLLAMA_PRELOAD_KEEP_ALIVE={{ ollama_preload_keep_alive }}
+# Seconds to wait for the load (first load of a 27B from ntfs3 is slow).
+OLLAMA_PRELOAD_TIMEOUT={{ ollama_preload_timeout }}

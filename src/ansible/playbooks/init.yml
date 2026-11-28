@@ -1,0 +1,14 @@
+---
+# Boot orchestration: /usr/local/bin/workstation-init.sh, its settings in
+# /etc/default/workstation-init and workstation-init.service, which gate the
+# stack on the required mounts at boot. Safe to converge; imported by site.yml.
+#
+# RECONSTRUCTED 2026-10-04 from site.yml ("Boot orchestration"), the role and
+# the sibling playbooks. The original (179 bytes, 27 Sep 18:42) was zeroed on
+# the ntfs3 volume (H13) and no copy survives: /srv/projects/second-brain has
+# no git history, because ai-obsidian-sync was never applied. If an original
+# turns up, it wins over this file.
+- name: Boot orchestration
+  hosts: quantum
+  roles:
+    - {role: workstation_init, tags: [init, workstation_init]}

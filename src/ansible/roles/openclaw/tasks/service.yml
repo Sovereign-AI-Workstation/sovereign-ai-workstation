@@ -1,0 +1,47 @@
+---
+- name: Deploy the gateway unit
+  ansible.builtin.template:
+    src: openclaw-gateway.service.j2
+    dest: "/etc/systemd/system/{{ openclaw_service }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: [Reload systemd, Restart the OpenClaw gateway]
+
+- name: Check the unit with systemd-analyze
+  ansible.builtin.command:
+    argv: [systemd-analyze, verify, "/etc/systemd/system/{{ openclaw_service }}.service"]
+  register: openclaw_unit_verify
+  changed_when: false
+  failed_when: openclaw_unit_verify.rc != 0
+  when: not ansible_check_mode
+
+# A failed earlier attempt leaves the unit in its start limit ("Start request
+# repeated too quickly"); clear it so this run's start is judged on its own.
+- name: Clear a previous failure of the unit
+  ansible.builtin.command:
+    argv: [systemctl, reset-failed, "{{ openclaw_service }}.service"]
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+# Handlers first: systemd must have the new unit and the restart must happen
+# with the profile and config this play wrote, before anything checks state.
+- name: Apply pending reloads and restarts
+  ansible.builtin.meta: flush_handlers
+
+# Runs in the dry run too whenever the unit exists, so a stopped or disabled
+# gateway shows as a change and `make` does not call the step converged
+# (2026-10-15: `systemctl disable --now` left make reporting "already converged").
+- name: Is the unit installed
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ openclaw_service }}.service"
+  register: openclaw_unit_file
+
+- name: Enable and start the gateway
+  ansible.builtin.systemd_service:
+    name: "{{ openclaw_service }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode or openclaw_unit_file.stat.exists

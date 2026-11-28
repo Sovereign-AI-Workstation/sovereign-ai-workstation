@@ -1,0 +1,7 @@
+---
+# Continue 2.0.0 is the FINAL release: upstream archived the repository
+# (read-only, no further fixes). Pinned, with that risk recorded. 2.1.0 is a
+# pre-release. Status: UNTESTED on quantum.
+continue_dev_version: "2.0.0"
+continue_dev_extension: Continue.continue
+continue_dev_code_cli: code

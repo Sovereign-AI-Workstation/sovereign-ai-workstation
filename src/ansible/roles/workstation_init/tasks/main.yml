@@ -1,0 +1,40 @@
+---
+# Deployed from src/workstation-init, the single copy. The version once inlined
+# in the monolith had drifted: it started podman-compose as root against a
+# compose file that does not exist, and ignored every failure.
+- name: Deploy the boot orchestration script
+  ansible.builtin.copy:
+    src: "{{ sovereign_src_root }}/workstation-init/workstation-init.sh"
+    dest: /usr/local/bin/workstation-init.sh
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Write the site settings
+  # Templated rather than seeded-once. The monolith used force: false, which
+  # meant a correction to the required-mount list could never reach the host.
+  ansible.builtin.template:
+    src: workstation-init.env.j2
+    dest: /etc/default/workstation-init
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Deploy the orchestration unit
+  ansible.builtin.template:
+    src: workstation-init.service.j2
+    dest: /etc/systemd/system/workstation-init.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+- name: Flush handlers so the unit is known before it is enabled
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable the orchestration unit
+  ansible.builtin.systemd_service:
+    name: workstation-init.service
+    enabled: true
+  # Dry run: the unit file was not written, so systemd does not know it yet.
+  when: not ansible_check_mode

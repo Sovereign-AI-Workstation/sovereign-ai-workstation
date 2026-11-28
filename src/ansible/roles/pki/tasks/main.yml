@@ -1,0 +1,232 @@
+---
+# step-ca as a rootless Quadlet. The root key is created once, behind
+# pki_allow_init, and never again while a CA exists.
+- name: Require the pinned step-ca image digest
+  ansible.builtin.assert:
+    that: step_ca_image_digest is match('^sha256:[0-9a-f]{64}$')
+    fail_msg: step_ca_image_digest is not pinned in host_vars; `make` pins it in bin/prereqs.
+    quiet: true
+
+- name: Name the image by digest
+  ansible.builtin.set_fact:
+    pki_image_ref: "{{ step_ca_image | regex_replace(':[^:/]+$', '') }}@{{ step_ca_image_digest }}"
+    pki_state: "{{ pki_state_dir | expanduser }}"
+    pki_password: "{{ pki_password_file | expanduser }}"
+
+- name: Let the admin user's services run without a login session
+  ansible.builtin.command:
+    argv: [loginctl, enable-linger, "{{ admin_user }}"]
+    creates: "/var/lib/systemd/linger/{{ admin_user }}"
+
+- name: Create the CA state and credential directories
+  become: false
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ pki_state | dirname }}"
+    - "{{ pki_state }}"
+    - "{{ pki_password | dirname }}"
+
+- name: Generate the CA password once
+  # Random, never printed or registered. It sits beside the encrypted keys so
+  # the CA starts unattended: it keeps the keys useless in a copied STEPPATH,
+  # it does not defend against admin_user. Invariant 4: a 0600 file, outside
+  # the vault, not in an environment variable.
+  become: false
+  ansible.builtin.shell:
+    cmd: set -o pipefail && umask 077 && head -c 32 /dev/urandom | base64 -w0 > "{{ pki_password }}"
+    executable: /bin/bash
+    creates: "{{ pki_password }}"
+
+- name: Check whether the image is present
+  become: false
+  ansible.builtin.command:
+    argv: [podman, image, exists, "{{ pki_image_ref }}"]
+  register: pki_image_present
+  changed_when: false
+  failed_when: pki_image_present.rc not in [0, 1]
+  check_mode: false
+
+- name: Pull the pinned image
+  become: false
+  ansible.builtin.command:
+    argv: [podman, pull, -q, "{{ pki_image_ref }}"]
+  changed_when: true
+  when: pki_image_present.rc == 1
+
+- name: Look for an existing CA
+  become: false
+  ansible.builtin.stat:
+    path: "{{ pki_state }}/config/ca.json"
+  register: pki_ca_before
+
+- name: Refuse to create a root key that was not asked for
+  ansible.builtin.assert:
+    that: pki_ca_before.stat.exists or (pki_allow_init | bool)
+    fail_msg: >-
+      No CA in {{ pki_state }}. Creating one makes a new root key; run the
+      guarded perimeter step (make passes -e pki_allow_init=true).
+    quiet: true
+
+- name: Initialise the CA (root and intermediate keys, ACME provisioner)
+  # One-off container, no network. Runs only when no ca.json exists, so a
+  # re-run can never replace the root.
+  become: false
+  ansible.builtin.command:
+    argv:
+      - podman
+      - run
+      - --rm
+      - --network=none
+      - --userns=keep-id
+      - -v
+      - "{{ pki_state }}:/home/step"
+      - -v
+      - "{{ pki_password }}:/run/step-ca.password:ro"
+      - --entrypoint
+      - step
+      - "{{ pki_image_ref }}"
+      - ca
+      - init
+      - --deployment-type=standalone
+      - "--name={{ pki_ca_name }}"
+      - "--dns={{ pki_dns_names | join(',') }}"
+      - "--address=127.0.0.1:{{ ports.step_ca }}"
+      - --provisioner=admin
+      - --password-file=/run/step-ca.password
+      - --provisioner-password-file=/run/step-ca.password
+      - --acme
+    creates: "{{ pki_state }}/config/ca.json"
+  when: not pki_ca_before.stat.exists
+
+- name: Look for the CA again
+  become: false
+  ansible.builtin.stat:
+    path: "{{ pki_state }}/config/ca.json"
+  register: pki_ca
+
+- name: Verify the CA configuration
+  when: pki_ca.stat.exists
+  block:
+    - name: Read ca.json
+      become: false
+      ansible.builtin.slurp:
+        src: "{{ pki_state }}/config/ca.json"
+      register: pki_ca_json
+
+    - name: Assert loopback-only and an ACME provisioner
+      vars:
+        ca: "{{ pki_ca_json.content | b64decode | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - ca.address == '127.0.0.1:' ~ ports.step_ca
+          - ca.authority.provisioners | selectattr('type', 'equalto', 'ACME') | list | length > 0
+        fail_msg: >-
+          ca.json listens on {{ ca.address }} or has no ACME provisioner.
+          Invariant 3: step-ca binds loopback only.
+        quiet: true
+
+- name: Publish the root certificate on the host
+  when: pki_ca.stat.exists
+  block:
+    - name: Create the public certificate directory
+      ansible.builtin.file:
+        path: "{{ pki_root_host_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Copy the root certificate (public) for Caddy and verify-caddy-mtls
+      ansible.builtin.copy:
+        src: "{{ pki_state }}/certs/root_ca.crt"
+        dest: "{{ pki_root_host_path }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the system trust tooling
+      ansible.builtin.apt:
+        name: [ca-certificates, openssl]
+        state: present
+
+    - name: Place the root in the local trust anchors
+      # update-ca-certificates only picks up *.crt under this directory.
+      ansible.builtin.copy:
+        src: "{{ pki_state }}/certs/root_ca.crt"
+        dest: "{{ pki_root_trust_path }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+      register: pki_trust_anchor
+
+    - name: Check whether the system bundle already trusts the root
+      # A self-signed root verifies against the bundle only if it is in it.
+      # Checked every run, not only on change: a run that died between the
+      # copy and the rebuild would otherwise never rebuild the bundle.
+      ansible.builtin.command:
+        argv: [openssl, verify, -CAfile, "{{ pki_system_bundle }}", "{{ pki_root_trust_path }}"]
+      register: pki_trust_before
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not (ansible_check_mode and pki_trust_anchor.changed)
+
+    - name: Rebuild the system trust store
+      ansible.builtin.command:
+        argv: [update-ca-certificates]
+      register: pki_trust_update
+      changed_when: true
+      when: pki_trust_anchor.changed or (pki_trust_before.rc | default(1)) != 0
+
+    - name: Confirm the system bundle trusts the root
+      ansible.builtin.command:
+        argv: [openssl, verify, -CAfile, "{{ pki_system_bundle }}", "{{ pki_root_trust_path }}"]
+      register: pki_trust_after
+      changed_when: false
+      failed_when: pki_trust_after.rc != 0
+      check_mode: false
+      when: not ansible_check_mode
+
+- name: Create the Quadlet directory
+  become: false
+  ansible.builtin.file:
+    path: ~/.config/containers/systemd
+    state: directory
+    mode: "0700"
+
+- name: Deploy the step-ca Quadlet
+  become: false
+  ansible.builtin.template:
+    src: step-ca.container.j2
+    dest: ~/.config/containers/systemd/step-ca.container
+    mode: "0644"
+  notify: [Reload user systemd, Restart step-ca]
+
+- name: Apply unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Start step-ca
+  # Quadlet units are generated, so they cannot be enabled; [Install] in the
+  # .container file plus linger starts it at boot.
+  become: false
+  ansible.builtin.systemd_service:
+    name: step-ca.service
+    scope: user
+    state: started
+  when: not ansible_check_mode
+
+- name: Wait for the CA to report healthy over TLS
+  ansible.builtin.uri:
+    url: "https://127.0.0.1:{{ ports.step_ca }}/health"   # a SAN; /etc/hosts is set later, by roles/caddy
+    ca_path: "{{ pki_root_host_path }}"
+    use_proxy: false
+  register: pki_health
+  retries: 15
+  delay: 2
+  until: pki_health.status == 200
+  when: not ansible_check_mode

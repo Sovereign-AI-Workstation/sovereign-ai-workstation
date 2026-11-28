@@ -1,0 +1,7 @@
+# {{ ansible_managed }} — seeded once by roles/onedrive (force: false).
+# Edit through OneDriveGUI, not here: the client hashes this file and refuses to
+# sync after a change until it is run with --resync.
+sync_dir = "{{ item.sync_dir }}"
+monitor_interval = "{{ item.monitor_interval | default(300) }}"
+skip_symlinks = "{{ item.skip_symlinks | default(true) | bool | lower }}"
+skip_file = "{{ item.skip_file | default('~*|.~*|*.tmp|*.swp|*.partial') }}"

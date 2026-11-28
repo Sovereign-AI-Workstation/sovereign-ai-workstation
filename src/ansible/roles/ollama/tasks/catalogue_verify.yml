@@ -1,0 +1,204 @@
+---
+# `make verify-models` (2026-10-15). Opt-in: tagged never, verify-models.
+#
+# 1. Capabilities: every catalogue model is in the store and reports what its
+#    role needs (/api/show): chat -> completion, vision -> vision, embedding ->
+#    embedding, autocomplete -> completion.
+# 2. VRAM fit: every chat and vision model is loaded ALONE (everything resident
+#    is unloaded first) at the context the gateway serves it with — the
+#    server's OLLAMA_CONTEXT_LENGTH, or the num_ctx baked into a derivative —
+#    and must be 100% on the GPU. This is the measurement the spec's "~4 GB
+#    left for KV" figures never had (they ignore the ~3.4 GiB the displays hold).
+#    /api/ps is trusted only when plausible: resident size at least half the
+#    size on disk (/api/tags). Otherwise the verdict comes from the GPU itself:
+#    amdgpu's mem_info_vram_used, read with nothing loaded and again after the
+#    load, and the delta must be at least 90% of the size on disk.
+#    Why (2026-10-15): gemma4:26b ships an MTP draft model ("gemma4-assistant",
+#    5 layers, speculative decoding) and Ollama 0.34's /api/ps reports only the
+#    draft — 1.12 GB — while rocm-smi showed ~19 GB more VRAM in use than idle.
+#    Untagged names are matched as name:latest, which is how Ollama stores them
+#    (the first run missed qwen25-32b-q4km-8k for that reason).
+# 3. Images through the gateway (D9): each vision model answers a request with
+#    an inline PNG on the local route; the same request to a claude-* name is
+#    refused with 400 before tokenization, credentials or egress.
+# 4. The preload model is loaded again at the end.
+#
+# Disruptive while it runs: it evicts the preloaded chat model. ~5-10 min.
+# Status: UNTESTED on quantum.
+- name: Catalogue check
+  when: not ansible_check_mode
+  block:
+    - name: Read each catalogue model's capabilities
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama }}/api/show"
+        method: POST
+        body_format: json
+        body: {model: "{{ item.name }}"}
+        use_proxy: false
+      loop: "{{ ollama_catalogue }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: ollama_cat_show
+
+    - name: Assert each model can do what its role needs
+      ansible.builtin.assert:
+        that: _need in (item.json.capabilities | default([]))
+        fail_msg: >-
+          {{ item.item.name }} ({{ item.item.role }}) reports capabilities
+          {{ item.json.capabilities | default([]) }}; needs '{{ _need }}'.
+        quiet: true
+      vars:
+        _need: >-
+          {{ {'chat': 'completion', 'vision': 'vision', 'embedding': 'embedding',
+              'autocomplete': 'completion', 'source': 'completion'}[item.item.role] }}
+      loop: "{{ ollama_cat_show.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+    - name: Load each chat and vision model alone and read where it landed
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          base="http://127.0.0.1:{{ ports.ollama }}"
+          vram() {
+            local f
+            for f in {{ ollama_verify_vram_glob }}; do
+              [[ -r $f ]] && { cat "$f"; return; }
+            done
+            echo -1
+          }
+          curl -fsS -m 10 "$base/api/ps" | jq -r '.models[].name' | while read -r r; do
+            curl -fsS -m 60 "$base/api/generate" -d "$(jq -nc --arg m "$r" '{model:$m,keep_alive:0}')" >/dev/null
+          done
+          # An unload returns before the runner has freed its VRAM.
+          for _ in $(seq 1 30); do
+            [[ $(curl -fsS -m 5 "$base/api/ps" | jq '.models | length') == 0 ]] && break
+            sleep 1
+          done
+          sleep 2
+          v0=$(vram)
+          curl -fsS -m {{ ollama_verify_timeout }} "$base/api/generate" \
+            -d "$(jq -nc --arg m "$M" '{model:$m,prompt:"ok",stream:false,keep_alive:"2m",options:{num_predict:1}}')" >/dev/null
+          v1=$(vram)
+          m="$M"; [[ $m == *:* ]] || m="$m:latest"
+          disk=$(curl -fsS -m 10 "$base/api/tags" \
+            | jq --arg m "$m" '[.models[] | select(.name==$m or .model==$m) | .size] | first // 0')
+          curl -fsS -m 10 "$base/api/ps" | jq -c --arg m "$m" --argjson disk "$disk" \
+              --argjson v0 "$v0" --argjson v1 "$v1" '
+            ([.models[] | select(.name==$m or .model==$m)] | first) as $p
+            | ($p.size // 0) as $size | ($p.size_vram // 0) as $sv
+            | (if $v0 >= 0 and $v1 >= 0 then $v1 - $v0 else -1 end) as $dv
+            | ($size > 0 and $disk > 0 and $size * 2 >= $disk) as $ps_ok
+            | {name: $m, context_length: $p.context_length, size: $size, size_vram: $sv,
+               disk_size: $disk, vram_delta: $dv,
+               judged_by: (if $ps_ok then "ps" else "vram" end),
+               full: (if $p == null then false
+                      elif $ps_ok then ($sv == $size)
+                      else ($dv >= 0 and $disk > 0 and $dv * 10 >= $disk * 9) end)}'
+        executable: /bin/bash
+      environment:
+        M: "{{ item.name }}"
+      loop: "{{ ollama_catalogue | selectattr('role', 'in', ['chat', 'vision']) | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: ollama_cat_fit
+      changed_when: false
+
+    - name: Report the fit (full = 100% on the GPU)
+      ansible.builtin.debug:
+        msg: "{{ ollama_cat_fit.results | map(attribute='stdout') | map('from_json') | list }}"
+
+    - name: Make a test image (64x64 PNG, generated, nothing read from disk)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import base64, struct, zlib
+            w = h = 64
+            raw = b"".join(b"\x00" + b"\xd0\x20\x20" * w for _ in range(h))
+            def chunk(t, d):
+                return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+            png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+            print(base64.b64encode(png).decode())
+      become: false
+      register: ollama_cat_png
+      changed_when: false
+
+    - name: Send the image through the gateway to each vision model (local route)
+      ansible.builtin.uri:
+        url: "{{ ollama_verify_gateway_url }}/chat/completions"
+        method: POST
+        body_format: json
+        body:
+          model: "{{ item.name }}"
+          max_tokens: 256
+          messages:
+            - role: user
+              content:
+                - {type: text, text: "What colour is this image? One word."}
+                - {type: image_url, image_url: {url: "data:image/png;base64,{{ ollama_cat_png.stdout }}"}}
+        timeout: "{{ ollama_verify_timeout }}"
+        use_proxy: false
+      loop: "{{ ollama_catalogue | selectattr('role', 'equalto', 'vision') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: ollama_cat_vision
+      # Collected and judged in the final assert, so one failure does not hide
+      # the rest of the report.
+      failed_when: false
+
+    - name: Send the same image to a cloud model name (must be refused, 400)
+      ansible.builtin.uri:
+        url: "{{ ollama_verify_gateway_url }}/chat/completions"
+        method: POST
+        body_format: json
+        body:
+          model: claude-verify-models-refusal
+          messages:
+            - role: user
+              content:
+                - {type: text, text: "x"}
+                - {type: image_url, image_url: {url: "data:image/png;base64,{{ ollama_cat_png.stdout }}"}}
+        status_code: [400]
+        use_proxy: false
+      register: ollama_cat_refusal
+      failed_when: false
+
+    - name: Assert every chat and vision model fits, and the image paths behave
+      ansible.builtin.assert:
+        that:
+          - _spilled | length == 0
+          - _vision_failed | length == 0
+          - ollama_cat_refusal.status | default(-1) == 400
+          # D9 refusal ("this model leaves the host ..."), or no cloud provider
+          # configured at all. The pre-D9 message ("forwards text content
+          # only") fails here: the gateway was not rebuilt.
+          - >-
+            'leaves the host' in (ollama_cat_refusal.json.error.message | default(''))
+            or 'not configured' in (ollama_cat_refusal.json.error.message | default(''))
+        fail_msg: >-
+          Not fully on the GPU (or not loaded, or not measurable): {{ _spilled }}.
+          Vision through the gateway: {{ _vision_failed if _vision_failed else 'all 200' }}.
+          Cloud refusal: {{ ollama_cat_refusal.status | default('none') }}
+          {{ ollama_cat_refusal.json.error.message | default('') }}.
+          A spill means the context is too large for ~20.6 GiB: lower num_ctx on a
+          derivative in ollama_catalogue (or OLLAMA_CONTEXT_LENGTH), re-run make.
+        quiet: true
+      vars:
+        _fit: "{{ ollama_cat_fit.results | map(attribute='stdout') | map('from_json') | list }}"
+        _spilled: "{{ _fit | rejectattr('full') | map(attribute='name') | list }}"
+        _vision_failed: >-
+          {{ ollama_cat_vision.results | rejectattr('status', 'equalto', 200)
+             | map(attribute='item.name')
+             | zip(ollama_cat_vision.results | rejectattr('status', 'equalto', 200)
+                   | map(attribute='json.error.message', default='no answer'))
+             | map('join', ': ') | list }}
+
+  always:
+    - name: Load the preload model again
+      ansible.builtin.systemd_service:
+        name: ollama-preload
+        state: restarted
+      failed_when: false

@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+[Unit]
+Description=AnythingLLM pod (rootless)
+Wants=network-online.target
+
+[Pod]
+PodName=anythingllm
+# Express binds every interface and has no bind setting, so it must not run
+# on the host network. In the pod it is published on 127.0.0.1 only; the
+# collector (:8888) is never published.
+Network=pasta:-T,{{ ports.gateway }},-T,{{ ports.ollama }}{{ (',-T,' ~ ports.ollama_cpu) if ollama_cpu_enabled | default(false) | bool else '' }}
+PublishPort=127.0.0.1:{{ ports.anythingllm }}:{{ ports.anythingllm }}
+# The image runs as uid 1000; map it to {{ admin_user }} so the bind-mounted
+# storage and .env stay owned by that user on the host.
+UserNS=keep-id:uid=1000,gid=1000
+
+[Install]
+WantedBy=default.target

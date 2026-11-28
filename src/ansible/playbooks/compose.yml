@@ -1,0 +1,78 @@
+---
+# Render the rootless app pods (Open WebUI, AnythingLLM, Open Notebook) as
+# podman-compose files in ../compose/apps/. The Quadlets stay the source of
+# truth: this renders the roles' own templates with the host's real variables
+# (the same engine as `make apps`), then bin/quadlet-to-compose converts them.
+# Nothing is deployed, nothing needs sudo, nothing is written outside
+# ../compose/apps/ and a temp directory.
+#
+#   make compose          regenerate
+#   make compose-check    exit 1 and show the diff if the files are stale
+#
+# Run from src/ansible. Status: UNTESTED on quantum (rendered and converted
+# here with ansible-core 2.17 and a stub podman only).
+- name: Render the app Quadlets as compose files
+  hosts: quantum
+  gather_facts: false
+  become: false
+  vars:
+    compose_roles: [open_webui, anythingllm, open_notebook]
+    compose_out: "{{ playbook_dir }}/../../compose/apps"
+    compose_check: false
+  # Static roles with when: false run no tasks, but expose their defaults to the
+  # tasks below at role-default precedence, so host_vars still wins (for
+  # example open_webui_enable_signup).
+  roles:
+    - {role: open_webui, when: false}
+    - {role: anythingllm, when: false}
+    - {role: open_notebook, when: false}
+  tasks:
+    - name: Make a scratch directory for the rendered Quadlets
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: quadlets-
+      register: compose_tmp
+      check_mode: false
+      changed_when: false
+
+    - name: Find every Quadlet template of those roles
+      # Discovered, not listed: a new .container.j2 or .pod.j2 is picked up (or
+      # fails the converter) instead of being silently missing from compose.
+      ansible.builtin.find:
+        paths: "{{ playbook_dir }}/../roles/{{ item }}/templates"
+        patterns: ["*.container.j2", "*.pod.j2"]
+      loop: "{{ compose_roles }}"
+      register: compose_found
+      check_mode: false
+
+    - name: Render them
+      ansible.builtin.template:
+        src: "{{ item.path }}"
+        dest: "{{ compose_tmp.path }}/{{ item.path | basename | regex_replace('\\.j2$', '') }}"
+        mode: "0600"
+      loop: "{{ compose_found.results | map(attribute='files') | flatten }}"
+      loop_control: {label: "{{ item.path | basename }}"}
+      check_mode: false
+      changed_when: false
+
+    - name: Convert to compose
+      ansible.builtin.command:
+        argv: >-
+          {{ [playbook_dir ~ '/../bin/quadlet-to-compose']
+             + (['--check'] if compose_check | bool else [])
+             + [compose_tmp.path, compose_out] }}
+      register: compose_run
+      check_mode: false
+      changed_when: "'wrote' in compose_run.stdout"
+      failed_when: compose_run.rc != 0
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg: "{{ compose_run.stdout_lines }}"
+
+    - name: Remove the scratch directory
+      ansible.builtin.file:
+        path: "{{ compose_tmp.path }}"
+        state: absent
+      check_mode: false
+      changed_when: false

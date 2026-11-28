@@ -1,0 +1,46 @@
+---
+- name: Create the cache and data directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ howdy_cache_dir }}"
+    - "{{ howdy_cache_dir }}/dlib-models"
+    - "{{ howdy_dlib_data_dir }}"
+
+- name: Check whether the cache exists yet
+  ansible.builtin.stat:
+    path: "{{ howdy_cache_dir }}/dlib-models"
+  register: howdy_models_cache_stat
+
+- name: Fetch the pinned dlib model archives
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/davisking/dlib-models/{{ howdy_dlib_models_commit }}/{{ item.key }}"
+    dest: "{{ howdy_cache_dir }}/dlib-models/{{ item.key }}"
+    checksum: "sha256:{{ item.value }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ howdy_dlib_models | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: howdy_models_cache_stat.stat.exists
+
+- name: Unpack the dlib model files
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail;
+      bunzip2 -c {{ howdy_cache_dir }}/dlib-models/{{ item.key | quote }}
+      > {{ (howdy_dlib_data_dir ~ '/' ~ (item.key | regex_replace('\.bz2$', ''))) | quote }}.tmp
+      && chmod 0644 {{ (howdy_dlib_data_dir ~ '/' ~ (item.key | regex_replace('\.bz2$', ''))) | quote }}.tmp
+      && mv {{ (howdy_dlib_data_dir ~ '/' ~ (item.key | regex_replace('\.bz2$', ''))) | quote }}.tmp
+      {{ (howdy_dlib_data_dir ~ '/' ~ (item.key | regex_replace('\.bz2$', ''))) | quote }}
+    executable: /bin/bash
+    creates: "{{ howdy_dlib_data_dir }}/{{ item.key | regex_replace('\\.bz2$', '') }}"
+  loop: "{{ howdy_dlib_models | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: howdy_models_cache_stat.stat.exists

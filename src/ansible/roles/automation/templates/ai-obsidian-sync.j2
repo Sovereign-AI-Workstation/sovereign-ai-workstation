@@ -1,0 +1,33 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Commits every {{ obsidian_sync_minute }} minutes with a generic message.
+# Commit meaningful changes by hand first, or that history is lost.
+set -euo pipefail
+VAULT_DIR="{{ vault_git_root }}"
+TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
+
+[ -d "${VAULT_DIR}" ] || exit 1
+cd "${VAULT_DIR}"
+
+if [ ! -d .git ]; then
+    git init -q
+    git branch -M main
+    cat > .gitignore <<'IGNORE'
+.obsidian/workspace*
+.obsidian/plugins/
+.trash/
+{% for p in vault_gitignore_additions %}
+{{ p }}
+{% endfor %}
+IGNORE
+    git add .gitignore
+    git commit -q -m "System Init: establishing baseline knowledge tracking"
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+    git add -A
+    git commit -q -m "Automated Backup: workstation sync at ${TIMESTAMP}"
+    if git remote | grep -q '^origin$'; then
+        git push -q origin main
+    fi
+fi

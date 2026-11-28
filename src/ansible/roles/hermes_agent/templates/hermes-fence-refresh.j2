@@ -1,0 +1,34 @@
+#!/usr/bin/python3 -I
+# {{ ansible_managed }}
+# Fills inet hermes_fence github_v4/github_v6 from https://api.github.com/meta
+# (keys: {{ hermes_github_meta_keys | join(', ') }}). Atomic: one nft transaction,
+# checked with nft -c first. On any failure the previous sets stay loaded.
+import ipaddress, json, os, subprocess, sys, tempfile, urllib.request
+KEYS = {{ hermes_github_meta_keys | to_json }}
+STATE = "/var/lib/hermes-fence/github.nft"
+req = urllib.request.Request("https://api.github.com/meta",
+                             headers={"Accept": "application/vnd.github+json", "User-Agent": "quantum-hermes-fence"})
+try:
+    meta = json.load(urllib.request.urlopen(req, timeout=20))
+except Exception as e:
+    sys.exit(f"hermes-fence-refresh: fetch failed, keeping current sets: {e}")
+v4, v6 = set(), set()
+for k in KEYS:
+    for c in meta.get(k, []):
+        n = ipaddress.ip_network(c, strict=False)
+        (v4 if n.version == 4 else v6).add(n)
+if len(v4) < 5:
+    sys.exit(f"hermes-fence-refresh: only {len(v4)} IPv4 ranges, refusing")
+def els(s):
+    return ", ".join(str(n) for n in ipaddress.collapse_addresses(sorted(s)))
+{% raw %}rules = ("flush set inet hermes_fence github_v4\n"
+         f"add element inet hermes_fence github_v4 {{ {els(v4)} }}\n"
+         "flush set inet hermes_fence github_v6\n"
+         + (f"add element inet hermes_fence github_v6 {{ {els(v6)} }}\n" if v6 else ""))
+{% endraw %}os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(STATE), delete=False) as f:
+    f.write(rules)
+subprocess.run(["/usr/sbin/nft", "-c", "-f", f.name], check=True)
+subprocess.run(["/usr/sbin/nft", "-f", f.name], check=True)
+os.replace(f.name, STATE)
+print(f"hermes-fence-refresh: {len(v4)} IPv4 and {len(v6)} IPv6 GitHub ranges loaded")

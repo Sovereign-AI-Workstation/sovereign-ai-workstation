@@ -1,0 +1,69 @@
+---
+# GUARDED: edits /etc/pam.d. Never part of site.yml.
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/howdy.yml -e confirm_apply=true
+#   ansible-playbook playbooks/howdy.yml -e confirm_apply=true
+#   (or: make howdy)
+#
+# Rollback (keeps /etc/howdy — config and enrolled models — unless
+# -e howdy_purge_models=true; keeps ~/.config/linux-enable-ir-emitter.toml):
+#   ansible-playbook playbooks/howdy.yml -e confirm_apply=true -e howdy_state=absent
+#
+# Howdy 3.0 (boltgolt/howdy, pinned commit) built from source, dlib in its own
+# venv, IR face unlock for the KDE screen locker with the BRIO's IR node.
+# roles/ir_emitter re-arms the emitter from PAM. Replaces Biopass, which could
+# not read the BRIO's IR stream (runbook, Biopass findings 2026-10-07).
+#
+# Not a boundary service: no port, nothing to a cloud model.
+# Status: UNTESTED on quantum.
+- name: Howdy face authentication
+  hosts: quantum
+  gather_facts: false
+
+  pre_tasks:
+    - name: Gather facts without escalation
+      ansible.builtin.setup:
+      become: false
+      tags: [always]
+
+    - name: Check for cached sudo credentials
+      ansible.builtin.command: sudo -n true
+      become: false
+      register: howdy_sudo
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Assert sudo credentials are cached
+      ansible.builtin.assert:
+        that: howdy_sudo.rc == 0
+        fail_msg: >-
+          sudo has no cached credentials. Run `sudo -v` and start again within
+          15 minutes (sudo-rs; see ansible.cfg). The dlib build is long:
+          `make howdy` keeps the credentials warm, a bare ansible-playbook does not.
+      tags: [always]
+
+    - name: Refuse to write without an explicit go-ahead
+      ansible.builtin.assert:
+        that: confirm_apply | default(false) | bool
+        fail_msg: Re-run with -e confirm_apply=true. This playbook edits /etc/pam.d; --check --diff first.
+      when: not ansible_check_mode
+      tags: [always]
+
+  roles:
+    # Present: the emitter tool first, so the PAM hook has something to call.
+    - role: ir_emitter
+      when:
+        - howdy_state | default('present') == 'present'
+        - howdy_ir_hook | default(true) | bool
+      tags: [ir]
+    - role: howdy
+      tags: [howdy, pam, auth]
+    # Absent: the emitter tool last, after the PAM hook that calls it is gone.
+    - role: ir_emitter
+      vars:
+        ir_emitter_state: absent
+      when: howdy_state | default('present') == 'absent'
+      tags: [ir]

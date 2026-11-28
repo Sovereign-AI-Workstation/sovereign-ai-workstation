@@ -1,0 +1,71 @@
+---
+- name: Create the script directory
+  ansible.builtin.file:
+    path: "{{ gdrive_script | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  register: gdrive_libexec
+
+- name: Install the bisync wrapper
+  # Root-owned: the timer runs it as operator, who must not be able to edit it.
+  ansible.builtin.template:
+    src: gdrive-bisync.sh.j2
+    dest: "{{ gdrive_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: not (ansible_check_mode and gdrive_libexec is changed)
+
+- name: Create the rclone config, state and user unit directories
+  become: false
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ gdrive_home }}/.config/rclone"
+    - "{{ gdrive_state_dir }}"
+    - "{{ gdrive_unit_dir }}"
+
+- name: Look for rclone.conf
+  become: false
+  ansible.builtin.stat:
+    path: "{{ gdrive_home }}/.config/rclone/rclone.conf"
+  register: gdrive_conf
+
+- name: Keep rclone.conf private (it holds the OAuth refresh token)
+  become: false
+  ansible.builtin.file:
+    path: "{{ gdrive_home }}/.config/rclone/rclone.conf"
+    mode: "0600"
+  when: gdrive_conf.stat.exists
+
+- name: Install the user service and timer
+  become: false
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ gdrive_unit_dir }}/{{ item }}"
+    mode: "0644"
+  loop: [gdrive-bisync.service, gdrive-bisync.timer]
+  register: gdrive_units
+
+- name: Detect the remote with the installed rclone
+  ansible.builtin.import_tasks: remote.yml
+
+- name: Reload the user manager
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    daemon_reload: true
+  when: gdrive_units is changed and not ansible_check_mode
+
+- name: Enable the timer (only once the remote exists, so it never runs half-configured)
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    name: gdrive-bisync.timer
+    enabled: "{{ gdrive_timer_enabled | bool and gdrive_remote_ready | bool }}"
+    state: "{{ 'started' if (gdrive_timer_enabled | bool and gdrive_remote_ready | bool) else 'stopped' }}"
+  when: not (ansible_check_mode and gdrive_units is changed)

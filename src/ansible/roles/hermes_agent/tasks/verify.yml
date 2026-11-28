@@ -1,0 +1,38 @@
+---
+# Read-only. The probe runs inside the same sandbox an operator session gets.
+- name: Verify
+  when: not hermes_pending | bool and not ansible_check_mode
+  vars:
+    hermes_probe_ports: "{{ ports.values() | map('int') | reject('equalto', ports.gateway | int) | unique | sort }}"
+  block:
+    - name: Install the probe
+      ansible.builtin.template: {src: hermes-probe.j2, dest: /etc/hermes/probe.sh, mode: "0755"}
+
+    - name: Zero the fence counters
+      ansible.builtin.command: {argv: [nft, reset, counters, table, inet, hermes_fence]}
+      changed_when: false
+
+    - name: Run the probe in the sandbox
+      ansible.builtin.command:
+        argv: [env, -u, SUDO_USER, /usr/local/sbin/hermes-run, --sandbox-exec, /etc/hermes/probe.sh]
+      register: hermes_probe
+      changed_when: false
+      failed_when: false
+
+    - name: Read the fence counters
+      ansible.builtin.command: {argv: [nft, list, counters, table, inet, hermes_fence]}
+      register: hermes_counters
+      changed_when: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ hermes_probe.stdout_lines + ['counters: ' ~ (hermes_counters.stdout | regex_findall('counter (\\w+) \\{[^}]*packets (\\d+)') | map('join', '=') | join(', '))] }}"
+
+    - name: Fail on any probe failure
+      ansible.builtin.assert:
+        that:
+          - hermes_probe.rc == 0
+          - hermes_counters.stdout is search('lo_rejects[^}]*packets [1-9]')
+          - hermes_counters.stdout is search('wan_rejects[^}]*packets [1-9]')
+        fail_msg: "Hermes sandbox verification failed (see Report). Do not use Hermes until it passes."
+        quiet: true

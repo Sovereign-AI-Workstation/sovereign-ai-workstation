@@ -1,0 +1,44 @@
+---
+# Two files from the .deb are diverted to names their readers ignore, before
+# the package is unpacked (or, if it already is, renamed aside now):
+#   /usr/share/pam-configs/biopass  -> pam-auth-update never offers Biopass, so
+#                                      it cannot reach common-auth (and sudo).
+#   /etc/ld.so.conf.d/biopass.conf  -> the bundled libcamera/onnxruntime stay
+#                                      private to Biopass (see runpath.yml).
+
+# If someone already ticked the box, take it out the way it went in, so
+# pam-auth-update's own bookkeeping stays consistent (a hand edit of
+# common-auth makes it refuse to manage the file afterwards).
+- name: Remove a pam-auth-update activation of Biopass
+  ansible.builtin.command: pam-auth-update --package --remove biopass
+  when: biopass_in_common_auth | bool
+  changed_when: true
+
+- name: Read the current diversions
+  ansible.builtin.command: dpkg-divert --list {{ item.path }}
+  loop: "{{ biopass_diversions }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: biopass_divert_list
+  changed_when: false
+  check_mode: false
+
+# --local: diverted whichever package ships the path. --rename moves an
+# already-installed file aside now.
+- name: Divert the files to names their readers ignore
+  ansible.builtin.command: >-
+    dpkg-divert --local --rename --divert {{ item.item.divert }} --add {{ item.item.path }}
+  loop: "{{ biopass_divert_list.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+  when: item.item.divert not in item.stdout
+  changed_when: true
+  register: biopass_divert_added
+
+# Drops /usr/lib/biopass from ld.so.cache if an earlier install had put it there.
+# A task, not a handler: verify.yml reads the cache in the same run, before
+# handlers would fire.
+- name: Rebuild the linker cache  # noqa: no-handler
+  ansible.builtin.command: ldconfig
+  when: biopass_divert_added is changed
+  changed_when: true

@@ -1,0 +1,37 @@
+# {{ ansible_managed }}
+# Rootless Quadlet for step-ca (roles/pki). Generates step-ca.service in the
+# user manager of {{ admin_user }}; linger starts it at boot.
+[Unit]
+Description=step-ca private certificate authority (rootless, loopback)
+
+[Container]
+ContainerName=step-ca
+Image={{ step_ca_image | regex_replace(':[^:/]+$', '') }}@{{ step_ca_image_digest }}
+# Host network so it binds 127.0.0.1:{{ ports.step_ca }} on the host and can
+# reach Caddy on 127.0.0.1:443 for TLS-ALPN-01 validation.
+Network=host
+{% for h in caddy_hosts %}
+AddHost={{ h }}:127.0.0.1
+{% endfor %}
+# keep-id: the CA files on the host stay owned by {{ admin_user }}.
+UserNS=keep-id
+Volume={{ pki_state_dir | expanduser }}:/home/step
+Volume={{ pki_password_file | expanduser }}:/home/step/secrets/password:ro
+NoNewPrivileges=true
+DropCapability=ALL
+# The image sets cap_net_bind_service on /usr/local/bin/step-ca as a file
+# capability (so it can bind :443 in other setups). Exec of such a file fails
+# with EPERM when the cap is missing from the bounding set (2026-10-04,
+# "/entrypoint.sh: line 107: /usr/local/bin/step-ca: Operation not permitted").
+# Kept; it is a capability of the user namespace, not of the host.
+AddCapability=NET_BIND_SERVICE
+ReadOnly=true
+HealthCmd=step ca health --ca-url https://127.0.0.1:{{ ports.step_ca }} --root /home/step/certs/root_ca.crt
+HealthInterval=60s
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

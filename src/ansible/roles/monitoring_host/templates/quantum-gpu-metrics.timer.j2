@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=AMD GPU metrics every {{ monitoring_host_gpu_interval }}
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec={{ monitoring_host_gpu_interval }}
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

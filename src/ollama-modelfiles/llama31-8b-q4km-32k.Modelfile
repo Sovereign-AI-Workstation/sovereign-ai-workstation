@@ -1,0 +1,5 @@
+# llama31-8b-q4km-32k
+# Bulk extraction, classification and corpus summarising. 4.58 GiB weights +
+# ~4 GiB KV at 32k f16 -> ~8.6 GiB resident. 128k fits at q8_0 KV (~13 GiB).
+FROM /srv/projects/models/lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf
+PARAMETER num_ctx 32768

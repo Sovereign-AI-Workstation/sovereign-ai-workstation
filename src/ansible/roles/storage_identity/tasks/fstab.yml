@@ -1,0 +1,38 @@
+---
+# ansible.posix.mount manages one fstab entry, keyed on its mount point:
+# idempotent, option-aware, and it never replaces a line it does not own. The
+# predecessor used lineinfile with a reconstructed whole-line template, which
+# could silently drop an option the live entry carried.
+#
+# Options carry the NUMERIC gid, not the group name, so these tasks diff
+# correctly under --check whether or not the group exists yet.
+- name: Report the entries this run will NOT enforce
+  ansible.builtin.debug:
+    msg: >-
+      Declared but not enforced:
+      {{ storage_fstab_entries | rejectattr('managed') | map(attribute='path') | join(', ') }}.
+      Root, the ESP, swap and /media/windows are opt-in; see vars/main.yml.
+
+- name: Set the fstab entries this role manages
+  ansible.posix.mount:
+    path: "{{ item.path }}"
+    src: "{{ item.src }}"
+    fstype: "{{ item.fstype }}"
+    opts: "{{ item.opts }}"
+    dump: "{{ item.dump }}"
+    passno: "{{ item.passno }}"
+    state: present
+  loop: "{{ storage_fstab_entries | selectattr('managed') | list }}"
+  loop_control:
+    label: "{{ item.path }} ({{ item.fstype }})"
+
+- name: Verify the whole file parses before anything depends on it
+  ansible.builtin.command:
+    argv: [findmnt, --verify]
+  register: storage_fstab_verify
+  changed_when: false
+  failed_when: storage_fstab_verify.rc | default(0) != 0
+
+- name: Reload systemd so the generated .mount units match the new fstab
+  ansible.builtin.systemd_service:
+    daemon_reload: true

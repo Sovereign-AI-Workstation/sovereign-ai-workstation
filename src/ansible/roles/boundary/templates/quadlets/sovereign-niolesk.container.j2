@@ -1,0 +1,10 @@
+{% set desc = 'Niolesk (diagram editor)' %}{% set after = ['sovereign-kroki.service'] %}
+{% include 'quadlets/_unit.j2' %}
+[Container]
+ContainerName=sovereign-niolesk
+Image=ghcr.io/webgiss/niolesk:latest
+Network=sovereign-sandbox.network
+PublishPort=127.0.0.1:{{ ports.niolesk }}:80
+Environment=KROKI_ENGINE_URL=https://kroki.sovereign.local
+NoNewPrivileges=true
+{% include 'quadlets/_tail.j2' %}

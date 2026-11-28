@@ -1,0 +1,58 @@
+# {{ ansible_managed }}
+# /etc/apparmor.d/rocm-toolchain — rendered by roles/rocm from the live
+# inventory of {{ rocm_tree.stdout }}/bin. Do not edit on the host.
+#
+# Every ROCm binary that is not a device tool: hipcc, amdclang*, the LLVM
+# tools, profilers, debuggers, utilities ({{ rocm_toolchain_paths | length }} in bin/ plus
+# llvm/bin/*). They legitimately read and write the user's work, so the
+# profile's job is the negative space: no network, no secrets, no writes to
+# the vault, no execution outside ROCm, the system toolchain and (optionally)
+# the user's own build output.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile rocm-toolchain {{ rocm_tree.stdout }}/{{ '{' }}{{ (rocm_toolchain_paths | map('regex_replace', '^' ~ (rocm_tree.stdout | regex_escape) ~ '/', '') | list + ['llvm/bin/*', 'lib/llvm/bin/*']) | join(',') }}{{ '}' }}{{ ' flags=(complain)' if rocm_apparmor_complain | bool else '' }} {
+  include <abstractions/base>
+  include <abstractions/consoles>
+  include <abstractions/python>
+  include <abstractions/perl>
+  include <abstractions/{{ apparmor_gpu_abstraction }}>   # HIP programs run under rocprof/rocgdb
+
+  # ROCm itself: tools call each other (hipcc -> clang -> lld, rocprof -> app).
+  /opt/rocm/ r,
+  /opt/rocm/core{,-{{ rocm_major }}} r,       # alternatives links into the tree
+  {{ rocm_tree.stdout }}/ r,
+  {{ rocm_tree.stdout }}/** mrix,
+
+  # The system toolchain and shell that the drivers invoke.
+  /{usr/,}bin/* mrix,
+  /usr/lib/** mr,
+  /usr/lib/gcc/** mrix,                    # cc1plus, collect2
+  /usr/libexec/** mrix,
+  /usr/include/** r,
+  /usr/share/** r,
+  /etc/ld.so.cache r,
+  /etc/alternatives/ r,
+  /etc/os-release r,
+  /usr/lib/os-release r,
+  @{PROC}/@{pid}/{cmdline,environ,fd/,mounts,mountinfo,cgroup} r,
+  @{sys}/devices/system/cpu/** r,
+
+  # The user's work.
+{% for p in rocm_toolchain_rw_paths %}
+  {{ p }} rwkl{{ 'mix' if rocm_toolchain_exec_user_binaries | bool else '' }},
+{% endfor %}
+  /tmp/ r,
+  /dev/shm/ r,
+
+  # The negative space. Denials win over every allow above.
+  deny network inet,
+  deny network inet6,
+  deny @{HOME}/.ssh/** rw,
+  deny @{HOME}/.gnupg/** rw,
+  deny @{HOME}/.config/sovereign-stack/** rw,   # compose env file, credentials dir
+  deny /etc/credstore/** rw,
+  deny /etc/step-ca/** rw,
+  deny /var/backups/** rw,
+  deny "{{ vault_path }}/**" w,
+}

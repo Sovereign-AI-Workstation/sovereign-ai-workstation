@@ -1,0 +1,91 @@
+---
+# Rollback. Synced files under gdrive_bind_source are never deleted by this role.
+
+- name: Stop and disable the timer
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    name: gdrive-bisync.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Stop a running sync
+  become: false
+  ansible.builtin.command:
+    argv: [systemctl, --user, stop, gdrive-bisync.service]
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Remove the user units
+  become: false
+  ansible.builtin.file:
+    path: "{{ gdrive_unit_dir }}/{{ item }}"
+    state: absent
+  loop: [gdrive-bisync.service, gdrive-bisync.timer]
+  register: gdrive_units_removed
+
+- name: Reload the user manager
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    daemon_reload: true
+  when: gdrive_units_removed is changed and not ansible_check_mode
+
+- name: Remove the wrapper
+  ansible.builtin.file:
+    path: "{{ gdrive_script }}"
+    state: absent
+
+- name: Unmount the bind and remove its fstab line
+  ansible.posix.mount:
+    path: "{{ gdrive_sync_dir_abs }}"
+    state: absent_from_fstab
+  register: gdrive_fstab_removed
+  # absent_from_fstab keeps the live mount; unmount next, so files stay
+  # visible until the line is really gone.
+
+- name: Unmount the bind
+  ansible.posix.mount:
+    path: "{{ gdrive_sync_dir_abs }}"
+    state: unmounted
+
+- name: Regenerate mount units from fstab
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: gdrive_fstab_removed is changed and not ansible_check_mode
+
+- name: Delete the remote
+  become: false
+  ansible.builtin.command:
+    argv: ["{{ rclone_bin }}", config, delete, "{{ gdrive_remote }}"]
+  changed_when: true
+  failed_when: false
+  when: gdrive_purge_user_data | bool and not ansible_check_mode
+
+- name: Delete the bisync state
+  become: false
+  ansible.builtin.file:
+    path: "{{ gdrive_state_dir }}"
+    state: absent
+  when: gdrive_purge_user_data | bool
+
+- name: Remove rclone
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: ["{{ rclone_link }}", "{{ rclone_root }}", "{{ rclone_cache }}"]
+  when: gdrive_remove_rclone | bool
+
+- name: Report what was kept
+  ansible.builtin.debug:
+    msg:
+      - "Kept: {{ gdrive_bind_source }} (the synced files) and the empty, immutable {{ gdrive_sync_dir_abs }}."
+      - "{{ '' if gdrive_purge_user_data | bool else token_msg }}"
+      - "{{ '' if gdrive_remove_rclone | bool else 'rclone stays in ' ~ rclone_root ~ ' (-e gdrive_remove_rclone=true removes it).' }}"
+  vars:
+    token_msg: >-
+      Also kept: the {{ gdrive_remote }}: remote in ~/.config/rclone/rclone.conf
+      (refresh token). -e gdrive_purge_user_data=true removes it; then revoke
+      rclone at myaccount.google.com/permissions.

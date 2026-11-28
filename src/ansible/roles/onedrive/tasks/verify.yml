@@ -1,0 +1,57 @@
+---
+- name: Read the client version
+  become: false
+  ansible.builtin.command:
+    argv: [/usr/bin/onedrive, --version]
+  register: onedrive_version_out
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Check the AppImage on disk
+  ansible.builtin.stat:
+    path: "{{ onedrivegui_appimage }}"
+    checksum_algorithm: sha256
+  register: onedrivegui_stat
+  check_mode: false
+
+- name: Require the pinned, root-owned AppImage
+  ansible.builtin.assert:
+    that:
+      - onedrivegui_stat.stat.exists
+      - onedrivegui_stat.stat.checksum == onedrivegui_sha256
+      - onedrivegui_stat.stat.pw_name == 'root'
+      - not onedrivegui_stat.stat.woth and not onedrivegui_stat.stat.wgrp
+    fail_msg: "{{ onedrivegui_appimage }} is missing, altered or writable by non-root."
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Require no systemd sync unit beside the GUI
+  ansible.builtin.command:
+    argv: [bash, -c, "systemctl --global is-enabled onedrive.service; systemctl is-enabled onedrive@{{ admin_user }}.service"]
+  register: onedrive_units
+  changed_when: false
+  failed_when: "'enabled' in (onedrive_units.stdout_lines | map('trim') | list)"
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Check which profiles still need a sign-in
+  become: false
+  ansible.builtin.stat:
+    path: "{{ onedrive_home }}/.config/onedrive/accounts/{{ item.name }}/refresh_token"
+  register: onedrive_tokens
+  loop: "{{ onedrive_profiles_resolved }}"
+  loop_control: {label: "{{ item.name }}"}
+
+- name: Report
+  ansible.builtin.debug:
+    msg:
+      - "{{ onedrive_version_out.stdout | default('onedrive: not installed yet (dry run)') }}"
+      - "OneDriveGUI {{ onedrivegui_version }} at {{ onedrivegui_appimage }} (menu: OneDriveGUI; autostart: {{ onedrivegui_autostart }})"
+      - "{{ pending | length }} profile(s) need a Microsoft sign-in: {{ pending | join(', ') if pending else 'none' }}"
+      - >-
+        {{ 'Sign-in is the one interactive step: start OneDriveGUI, pick the profile,
+        log in in the browser window and paste the response URL back if asked.'
+        if pending else 'All profiles are signed in.' }}
+  vars:
+    pending: "{{ onedrive_tokens.results | rejectattr('stat.exists') | map(attribute='item.name') | list }}"

@@ -1,0 +1,69 @@
+---
+# Only when the declared install differs from the recorded one. Purges, in
+# order: AMD's 7.2 noble leftovers, everything amdgpu-uninstall owns (amdgpu*,
+# amdrocm*, and Mesa-amdgpu through amdgpu-core), amdgpu-install itself (so
+# its repository files come back intact), and the repository files other
+# tools added. The kernel module stays loaded until the reboot the Makefile
+# asks for; the display keeps running on it.
+- name: Clean out previous AMD GPU and ROCm installations
+  when: rocm_needs_reinstall | bool and not ansible_check_mode
+  block:
+    - name: Purge the AMD 7.2 (noble) packages
+      ansible.builtin.apt:
+        name: "{{ rocm_legacy }}"
+        state: absent
+        purge: true
+      when: rocm_legacy | length > 0
+
+    - name: Run amdgpu-uninstall for every ROCm release (progress in {{ rocm_log }})
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail;
+          systemd-run --unit=sovereign-amdgpu-uninstall --collect --wait --pipe --quiet
+          -E DEBIAN_FRONTEND=noninteractive -E NEEDRESTART_MODE=l
+          amdgpu-uninstall -y --rocmrelease=all 2>&1 | tee -a {{ rocm_log }}
+        removes: /usr/bin/amdgpu-uninstall
+      register: rocm_uninstall
+      changed_when: true
+
+    - name: Purge amdgpu-install
+      ansible.builtin.apt:
+        name: amdgpu-install
+        state: absent
+        purge: true
+
+    - name: Remove repository files no package owns any more
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/sources.list.d/rocm.sources       # added by this role on 3 Oct
+        - /etc/apt/sources.list.d/rocm.list
+        - /etc/apt/sources.list.d/amdgpu.list
+        - /etc/apt/sources.list.d/amdrocm-stable.sources
+        - /etc/apt/keyrings/rocm.asc
+        - /etc/apt/keyrings/rocm.gpg
+        - /etc/apt/keyrings/amdrocm.gpg
+        - /etc/apt/preferences.d/repo-radeon-pin-600
+        - "{{ rocm_state_file }}"
+
+    - name: Refresh the package index
+      ansible.builtin.apt:
+        update_cache: true
+
+    # From here on a rerun resumes the install instead of purging again.
+    - name: Record that the declared install is in progress
+      ansible.builtin.copy:
+        dest: "{{ rocm_state_file }}"
+        content: "{{ rocm_declared | trim }} state=installing\n"
+        mode: "0644"
+
+- name: Report what a real run would purge
+  ansible.builtin.debug:
+    msg: >-
+      Would purge {{ rocm_legacy | length }} AMD 7.2 packages ({{ rocm_legacy | join(' ') }}),
+      then run `amdgpu-uninstall -y --rocmrelease=all`
+      ({{ rocm_pkgs.keys() | select('match', '^(amdgpu|amdrocm|mesa-amdgpu)') | list | length }} AMD packages installed),
+      purge amdgpu-install and remove the AMD repository files.
+  when: rocm_needs_reinstall | bool and ansible_check_mode

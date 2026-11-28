@@ -1,0 +1,4 @@
+---
+# Local name, so it can never collide with an abstraction the apparmor
+# package ships. Profiles say: include <abstractions/sovereign-gpu>
+apparmor_gpu_abstraction: sovereign-gpu

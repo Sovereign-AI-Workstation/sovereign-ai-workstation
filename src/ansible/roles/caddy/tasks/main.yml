@@ -1,0 +1,175 @@
+---
+# Caddy as a rootless Quadlet, loopback only (decision 2026-10-04). Requires
+# roles/pki first: the root certificate and step-ca.service.
+- name: Require the pinned Caddy image digest
+  ansible.builtin.assert:
+    that: caddy_image_digest is match('^sha256:[0-9a-f]{64}$')
+    fail_msg: caddy_image_digest is not pinned in host_vars; `make` pins it in bin/prereqs.
+    quiet: true
+
+- name: Name the image by digest
+  ansible.builtin.set_fact:
+    caddy_image_ref: "{{ caddy_image | regex_replace(':[^:/]+$', '') }}@{{ caddy_image_digest }}"
+
+- name: Resolve the private domains locally
+  # DNS-01 against a private ACME needs the names to resolve without asking a
+  # public resolver, which would leak the hostnames.
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^127\.0\.0\.1\s+.*sovereign\.local'
+    line: "127.0.0.1 {{ caddy_hosts | join(' ') }}"
+    state: present
+
+- name: Let rootless Podman bind the HTTPS port
+  ansible.posix.sysctl:
+    name: net.ipv4.ip_unprivileged_port_start
+    value: "{{ caddy_unprivileged_port_start }}"
+    sysctl_file: /etc/sysctl.d/60-sovereign-unprivileged-ports.conf
+    sysctl_set: true
+    state: present
+
+- name: Create the configuration directory
+  # Logs go to stderr, i.e. the user journal (Caddyfile), not to files.
+  become: false
+  ansible.builtin.file:
+    path: "{{ caddy_config_dir | expanduser }}"
+    state: directory
+    mode: "0700"
+
+- name: Check whether the image is present
+  become: false
+  ansible.builtin.command:
+    argv: [podman, image, exists, "{{ caddy_image_ref }}"]
+  register: caddy_image_present
+  changed_when: false
+  failed_when: caddy_image_present.rc not in [0, 1]
+  check_mode: false
+
+- name: Pull the pinned image
+  become: false
+  ansible.builtin.command:
+    argv: [podman, pull, -q, "{{ caddy_image_ref }}"]
+  changed_when: true
+  when: caddy_image_present.rc == 1
+
+- name: Check whether Caddy is running
+  become: false
+  ansible.builtin.command:
+    argv: [podman, container, inspect, --format, "{{ '{{' }}.State.Running{{ '}}' }}", caddy]
+  register: caddy_state
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Remember whether a reload is possible
+  ansible.builtin.set_fact:
+    caddy_was_running: "{{ caddy_state.rc == 0 and caddy_state.stdout | trim == 'true' }}"
+
+- name: Deploy the Caddyfile
+  # validate runs the pinned image against the candidate file, with the root
+  # certificate mounted where the Caddyfile expects it, so a broken Caddyfile
+  # never replaces the live one and the perimeter cannot be taken down by this
+  # role. No network for the check.
+  become: false
+  ansible.builtin.copy:
+    src: "{{ sovereign_src_root }}/{{ caddy_config_src }}"
+    dest: "{{ caddy_config_dir | expanduser }}/Caddyfile"
+    mode: "0600"
+    validate: >-
+      podman run --rm --network=none
+      -v %s:/etc/caddy/Caddyfile:ro
+      -v {{ caddy_root_ca }}:/etc/step-ca/certs/root_ca.crt:ro
+      {{ caddy_image_ref }} caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+  notify: Reload Caddy
+
+- name: Deploy the Caddy Quadlet
+  become: false
+  ansible.builtin.template:
+    src: caddy.container.j2
+    dest: ~/.config/containers/systemd/caddy.container
+    mode: "0644"
+  register: caddy_quadlet
+  notify: [Reload user systemd for Caddy, Restart Caddy]
+
+- name: Apply configuration and unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Start Caddy
+  become: false
+  ansible.builtin.systemd_service:
+    name: caddy.service
+    scope: user
+    state: started
+  when: not ansible_check_mode
+
+- name: Install the read-only mTLS verification script
+  ansible.builtin.copy:
+    src: "{{ sovereign_src_root }}/verify-caddy-mtls/verify-caddy-mtls.sh"
+    dest: /usr/local/bin/verify-caddy-mtls
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check that the HTTPS port is bound to loopback only
+  ansible.builtin.command:
+    argv: [ss, -tlnH, "sport = :{{ ports.caddy_https }}"]
+  register: caddy_listen
+  changed_when: false
+  until: caddy_listen.stdout | length > 0
+  retries: 10
+  delay: 2
+  when: not ansible_check_mode
+
+- name: Assert no listener beyond loopback (Invariant 3)
+  ansible.builtin.assert:
+    that: >-
+      caddy_listen.stdout_lines | map('split') | map(attribute=3)
+      | reject('match', '^(127\.0\.0\.1|\[::1\]):') | list | length == 0
+    fail_msg: "Caddy listens beyond loopback: {{ caddy_listen.stdout }}"
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Assert every site is served a step-ca certificate valid for its name
+  # Fails closed if Caddy fell back to its internal CA ("Caddy Local
+  # Authority", live 2026-10-05) or the chain does not verify. TLS 1.3 sends
+  # the server certificate before asking for a client one, so the mTLS sites
+  # are checked the same way without a client certificate. Retries cover
+  # first issuance over ACME after a restart.
+  become: false
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+      openssl s_client -connect 127.0.0.1:{{ ports.caddy_https }} -servername "$H" -showcerts </dev/null 2>/dev/null \
+        | awk -v d="$d" '/BEGIN CERT/{n++; p=1; f=d "/c" n ".pem"} p{print > f} /END CERT/{p=0; close(f)}' || true
+      [ -s "$d/c1.pem" ] || { echo "$H: no certificate served"; exit 1; }
+      issuer=$(openssl x509 -in "$d/c1.pem" -noout -issuer)
+      echo "$issuer"
+      # Caddy's internal CA never turns into step-ca by waiting: stop retrying.
+      case "$issuer" in *"Caddy Local Authority"*) echo "$H: served by Caddy's internal CA"; exit 3;; esac
+      cat /dev/null "$d"/c[2-9].pem > "$d/chain.pem" 2>/dev/null || true
+      args=(-CAfile {{ caddy_root_ca }} -verify_hostname "$H")
+      [ -s "$d/chain.pem" ] && args+=(-untrusted "$d/chain.pem")
+      openssl verify "${args[@]}" "$d/c1.pem"
+  environment:
+    H: "{{ item }}"
+  loop: "{{ caddy_hosts | reject('equalto', 'ca.sovereign.local') | list }}"
+  register: caddy_issuer
+  changed_when: false
+  retries: 20
+  delay: 3
+  until: caddy_issuer.rc in [0, 3]
+  failed_when: caddy_issuer.rc != 0
+  when: not ansible_check_mode
+
+- name: Note the boundary findings this role does not close
+  ansible.builtin.debug:
+    msg: >-
+      Caddy deployed as a rootless Quadlet on 127.0.0.1:{{ ports.caddy_https }}.
+      Closed: :443 on every interface (Risk Register §8). Still open: any
+      step-ca client certificate opens every mTLS site, Ollama and LM Studio
+      remain reachable around Caddy on loopback (§4.3), and
+      ip_unprivileged_port_start={{ caddy_unprivileged_port_start }} lets any
+      local user bind 443-1023. Issue a client certificate, then run
+      `sudo verify-caddy-mtls`.

@@ -1,0 +1,77 @@
+---
+- name: Apply pending unit, profile and binary changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure Ollama is running
+  ansible.builtin.systemd_service:
+    name: ollama
+    state: started
+  # --check does not write the unit on a fresh host, so systemd cannot find it.
+  # Same reasoning as "Enable Ollama and its preload" in service.yml.
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Wait for the API on loopback
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ ports.ollama }}"
+    timeout: 60
+  when: not ansible_check_mode
+
+- name: Read the current invocation of the unit
+  ansible.builtin.command:
+    argv: [systemctl, show, ollama, -p, InvocationID, --value]
+  register: ollama_invocation
+  changed_when: false
+  check_mode: false
+
+# 2026-10-04: the live unit had DeviceAllow=/dev/dri, a directory, which
+# systemd ignores. The render nodes were outside the device allow-list, ROCm
+# and Vulkan both found nothing, and Ollama ran CPU-only without an error.
+# Only the discovery line in the journal says so. Fail the play on it.
+- name: Read GPU discovery for this invocation
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      set -o pipefail; journalctl -o cat _SYSTEMD_INVOCATION_ID={{ ollama_invocation.stdout | trim }}
+      | grep 'msg="inference compute"'
+  register: ollama_compute
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  until: ollama_compute.stdout | length > 0
+  retries: 15
+  delay: 2
+  when: not ansible_check_mode
+
+- name: Assert Ollama found the GPU through ROCm
+  ansible.builtin.assert:
+    that:
+      - ollama_compute.stdout is search('library=rocm', ignorecase=true)
+      - ollama_compute.stdout is search(gpu_arch)
+    fail_msg: >-
+      Ollama did not discover {{ gpu_arch }} through ROCm. Discovery said:
+      {{ ollama_compute.stdout | default('nothing') }}. Check DeviceAllow in
+      the unit, the ROCm runners under /usr/local/lib/ollama and AppArmor
+      DENIED lines.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Read the daemon's AppArmor label
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      set -o pipefail; pid=$(systemctl show ollama -p MainPID --value);
+      cat /proc/$pid/attr/apparmor/current 2>/dev/null || cat /proc/$pid/attr/current
+  register: ollama_label
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Assert the daemon runs under the named profile
+  ansible.builtin.assert:
+    that: (ollama_label.stdout | trim) == (ollama_apparmor_profile ~ ' (' ~ ('complain' if ollama_apparmor_complain | bool else 'enforce') ~ ')')
+    fail_msg: >-
+      ollama runs as '{{ ollama_label.stdout | default('') }}', expected
+      '{{ ollama_apparmor_profile }} ({{ 'complain' if ollama_apparmor_complain | bool else 'enforce' }})'.
+    quiet: true
+  when: not ansible_check_mode

@@ -1,0 +1,7 @@
+# {{ ansible_managed }}
+# Tool servers that parse model-supplied input (Structurizr MCP, 2026-10-21).
+# Internal: no route to the internet and none to the host, so a DSL
+# `!include https://…` or `http://host.containers.internal:…` fails.
+[Network]
+NetworkName={{ boundary_tools_network_name }}
+Internal=true

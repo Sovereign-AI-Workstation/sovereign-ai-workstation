@@ -1,0 +1,65 @@
+---
+# OneDrive for admin_user: the abraunegg/onedrive client from its upstream-
+# endorsed OBS repository, and OneDriveGUI as a pinned AppImage that drives it.
+# Status: UNTESTED on quantum (written 2026-10-16 from the vault).
+#
+# This is cloud STORAGE, not a cloud model, so Invariant 1 does not cover it,
+# and the §4.1 classification policy that should rule on it does not exist.
+# Until it does, the role enforces the one rule it can: nothing under the
+# vault, /srv or any agent workspace may be inside a sync_dir (preflight).
+
+onedrive_state: present            # present | absent
+
+# --- Client: abraunegg/onedrive -----------------------------------------------
+# Upstream says never use the Debian/Ubuntu archive package; the OBS build by
+# Norbert Preining is the endorsed one (docs/ubuntu-package-install.md).
+# Read 2026-10-16: xUbuntu_26.04 carries onedrive 2.5.11-1+np1+1.1 (amd64).
+onedrive_obs_release: "{{ ansible_facts.distribution_version }}"   # 26.04
+onedrive_obs_base: "https://download.opensuse.org/repositories/home:/npreining:/debian-ubuntu-onedrive/xUbuntu_{{ onedrive_obs_release }}/"
+onedrive_obs_key_url: "{{ onedrive_obs_base }}Release.key"
+# Fingerprint of the OBS project key, read 2026-10-16. The key EXPIRES
+# 2026-10-24; OBS extends project keys in place (same fingerprint), so the role
+# re-fetches it every run and checks the fingerprint, never the file hash.
+onedrive_obs_key_fingerprint: 63CE457B3C269D011BCD74ABB8AC39B0876D807E
+onedrive_obs_key_warn_days: 14
+onedrive_keyring: /etc/apt/keyrings/obs-onedrive.asc
+# OneDriveGUI 1.3.2 refuses older clients.
+onedrive_min_version: "2.5.11"
+
+# --- GUI: bpozdena/OneDriveGUI ------------------------------------------------
+# sha256 measured 2026-10-16 on the downloaded asset; matches the digest
+# GitHub publishes for it.
+onedrivegui_version: "1.3.2"
+onedrivegui_sha256: d2a3b21ff12de975a4d6d52c4a997a276ecb60ea342d18b0787479280207558d
+onedrivegui_url: "https://github.com/bpozdena/OneDriveGUI/releases/download/v{{ onedrivegui_version }}/OneDriveGUI-{{ onedrivegui_version }}-x86_64.AppImage"
+# Unversioned on purpose: the GUI writes $APPIMAGE (the resolved path) into its
+# own autostart entry, so a versioned filename would break autostart on upgrade.
+onedrivegui_dir: /opt/onedrivegui
+onedrivegui_appimage: "{{ onedrivegui_dir }}/OneDriveGUI.AppImage"
+# type-2 AppImage runtime needs FUSE 2 (renamed with the t64 transition).
+onedrivegui_fuse_package: libfuse2t64
+onedrivegui_autostart: true
+onedrivegui_start_minimized: true
+onedrivegui_debug_level: INFO       # GUI default is DEBUG, which logs every file name
+
+# --- Profiles (one per OneDrive account) --------------------------------------
+# Seeded once. The client stores a hash of its config and demands --resync
+# after any change, so the role never rewrites an existing config: change sync
+# options in the GUI. Login is interactive (Microsoft OAuth) on first start.
+# The refresh token lands in ~/.config/onedrive/accounts/<name>/refresh_token
+# (0600, outside the vault) — never copy it anywhere else.
+onedrive_profiles:
+  - name: personal
+    sync_dir: "~/OneDrive"
+    auto_sync: true                 # start --monitor when the GUI starts
+    monitor_interval: 300
+    skip_symlinks: true             # a symlink must never pull the vault into the cloud
+
+# Paths no sync_dir may be inside of, or contain. Extend, do not shrink.
+onedrive_forbidden_roots:
+  - "{{ vault_path }}"
+  - /srv
+  - /var/lib
+  - /etc
+  - /opt
+onedrive_purge_user_data: false     # with state=absent: also delete configs (NOT the synced files)

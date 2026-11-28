@@ -1,0 +1,53 @@
+---
+- name: Create the data directory
+  ansible.builtin.file:
+    path: "{{ open_webui_data }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+
+- name: Generate the session signing key once
+  # Never printed or registered; a 0600 file mounted read-only (invariant 4).
+  # start.sh re-exports it into the uvicorn process, inside the container only.
+  become: false
+  ansible.builtin.shell:
+    cmd: set -o pipefail && umask 077 && head -c 48 /dev/urandom | base64 -w0 > "{{ open_webui_secret_file | expanduser }}"
+    executable: /bin/bash
+    creates: "{{ open_webui_secret_file | expanduser }}"
+
+- name: Deploy the Open WebUI Quadlets
+  become: false
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "~/.config/containers/systemd/{{ item }}"
+    mode: "0644"
+  loop: [open-webui.pod, open-webui.container]
+  notify: [Reload user systemd for Open WebUI, Restart Open WebUI]
+
+- name: Apply unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Start Open WebUI
+  become: false
+  ansible.builtin.systemd_service:
+    name: open-webui-pod.service
+    scope: user
+    state: started
+  when: not ansible_check_mode
+
+- name: Wait for Open WebUI on loopback
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.open_webui }}/health"
+    use_proxy: false
+  register: open_webui_health
+  retries: 60
+  delay: 5
+  until: open_webui_health.status == 200
+  when: not ansible_check_mode
+
+- name: Assert the published port is loopback-only (invariant 3)
+  ansible.builtin.include_tasks: "{{ role_path }}/../apps_base/tasks/assert_loopback.yml"
+  vars:
+    apps_port: "{{ ports.open_webui }}"
+  when: not ansible_check_mode

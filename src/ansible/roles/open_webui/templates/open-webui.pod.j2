@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Open WebUI pod (rootless)
+Wants=network-online.target
+
+[Pod]
+PodName=open-webui
+# pasta forwards exactly two host loopback ports into the pod, so the app
+# reaches the gateway and Ollama on its own 127.0.0.1 and nothing else on the
+# host's loopback (no --map-host-loopback, no host network).
+Network=pasta:-T,{{ ports.gateway }},-T,{{ ports.ollama }}{{ (',-T,' ~ ports.ollama_cpu) if ollama_cpu_enabled | default(false) | bool else '' }}
+PublishPort=127.0.0.1:{{ ports.open_webui }}:{{ ports.open_webui }}
+
+[Install]
+WantedBy=default.target

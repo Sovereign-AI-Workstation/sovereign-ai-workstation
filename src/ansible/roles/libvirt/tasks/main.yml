@@ -1,0 +1,50 @@
+---
+# roles/libvirt — run as admin_user with become=true (ansible.cfg).
+# Status: Tested on quantum 2026-10-20 (apply, smoke guest and verify green; ansible-core 2.21.4).
+- name: Preflight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [libvirt, libvirt-preflight]
+
+- name: Packages (service starts held back until configured)
+  ansible.builtin.import_tasks: packages.yml
+  when: libvirt_state == 'present'
+  tags: [libvirt, libvirt-packages]
+
+- name: Access, sockets and daemon configuration
+  ansible.builtin.import_tasks: access.yml
+  when: libvirt_state == 'present'
+  tags: [libvirt, libvirt-access]
+
+- name: Apply configuration to the daemon
+  ansible.builtin.meta: flush_handlers
+  tags: [libvirt, libvirt-access]
+
+- name: Storage pools on vm
+  ansible.builtin.import_tasks: storage.yml
+  when: libvirt_state == 'present'
+  tags: [libvirt, libvirt-storage]
+
+- name: Default NAT network
+  ansible.builtin.import_tasks: network.yml
+  when: libvirt_state == 'present'
+  tags: [libvirt, libvirt-network]
+
+- name: Guest backup (script and daily timer)
+  ansible.builtin.import_tasks: backup.yml
+  when: libvirt_state == 'present'
+  tags: [libvirt, libvirt-backup]
+
+- name: Smoke test (transient guest)
+  ansible.builtin.import_tasks: smoke.yml
+  when: libvirt_state == 'present' and libvirt_smoke | bool and not ansible_check_mode
+  tags: [libvirt, libvirt-smoke]
+
+- name: Verify
+  ansible.builtin.import_tasks: verify.yml
+  when: libvirt_state == 'present'
+  tags: [libvirt, libvirt-verify]
+
+- name: Remove
+  ansible.builtin.import_tasks: absent.yml
+  when: libvirt_state == 'absent'
+  tags: [libvirt, libvirt-absent]

@@ -1,0 +1,6 @@
+# {{ ansible_managed }}
+# Rootless Podman storage for {{ admin_user }}. The graphroot is redirected onto
+# the SATA sandbox SSD so container writes stay off the OS NVMe's write budget.
+[storage]
+driver = "overlay"
+graphroot = "{{ podman_graphroot }}"

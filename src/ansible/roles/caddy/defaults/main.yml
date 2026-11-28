@@ -1,0 +1,15 @@
+---
+# The single copy of the Caddyfile stays at src/caddy/Caddyfile and is deployed
+# from there. Copying it into this role would create the second source of truth
+# that this corpus keeps producing.
+caddy_config_src: caddy/Caddyfile
+# Caddy runs as a rootless Quadlet for admin_user (decision 2026-10-04). The
+# container reads its Caddyfile from this directory, mounted read-only; a
+# directory rather than a file mount so `caddy reload` sees a replaced file.
+caddy_config_dir: "~{{ admin_user }}/.config/sovereign-caddy"
+# Rootless Podman cannot bind below net.ipv4.ip_unprivileged_port_start
+# (default 1024). 443 lets any local user bind 443-1023: acceptable on a
+# single-user host, recorded in the Risk Register. :80 stays privileged.
+caddy_unprivileged_port_start: 443
+# The public step-ca root, published by roles/pki.
+caddy_root_ca: /etc/step-ca/certs/root_ca.crt

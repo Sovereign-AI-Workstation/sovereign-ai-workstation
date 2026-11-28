@@ -1,0 +1,29 @@
+---
+- name: Say plainly that nothing was written
+  ansible.builtin.debug:
+    msg:
+      - "CHECK MODE — nothing was written to {{ inventory_hostname }}."
+      - "To apply:  make howdy"
+  when: ansible_check_mode
+  tags: [always]
+
+- name: What to do next
+  ansible.builtin.debug:
+    msg:
+      - "Howdy {{ howdy_version[:7] }} installed; dlib {{ howdy_dlib_version }} in {{ howdy_venv }}."
+      - "PAM scope: {{ howdy_pam_services | join(', ') }}. IR camera: {{ howdy_device_path }}"
+      - "Enrolled: {{ 'yes' if (howdy_model_stat.stat.exists | default(false)) else 'NO — nothing authenticates by face yet' }}"
+      - ""
+      - "Enrol (interactive, once):"
+      - "  linux-enable-ir-emitter run          # arm the emitter (as you)"
+      - "  sudo howdy add                        # look at the camera; give it a label"
+      - "  sudo howdy list"
+      - "Test without locking anything:"
+      - "  linux-enable-ir-emitter run && sudo howdy test    # opens a window with the IR feed"
+      - "Then: lock the screen (Meta+L), wake it, look at the camera, press Enter at Unlock."
+      - ""
+      - "Logs:     journalctl -b -t kscreenlocker_greet ; journalctl -b | grep -i howdy"
+      - "Runbook:  Automation/howdy-install-runbook.md"
+      - "Rollback: ansible-playbook playbooks/howdy.yml -e confirm_apply=true -e howdy_state=absent"
+  when: not ansible_check_mode and howdy_state == 'present'
+  tags: [always]

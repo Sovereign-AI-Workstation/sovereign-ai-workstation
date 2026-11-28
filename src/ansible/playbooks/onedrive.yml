@@ -1,0 +1,45 @@
+---
+# OneDrive for operator: abraunegg/onedrive (OBS package, pinned) driven by
+# OneDriveGUI (pinned AppImage, sha256). `make onedrive` (guarded: it adds a
+# third-party apt repository whose maintainer scripts run as root).
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/onedrive.yml
+#   ansible-playbook playbooks/onedrive.yml
+#   ansible-playbook playbooks/onedrive.yml -e onedrive_state=absent   # rollback
+#
+# Not a boundary service and not a cloud model: no listener, no Caddy site, no
+# gateway. It IS an egress path for files (to Microsoft), which §4.1 has not
+# ruled on; the role refuses any sync_dir overlapping the vault or /srv.
+# One manual step remains by nature: the Microsoft sign-in per profile.
+# Status: UNTESTED on quantum.
+- name: OneDrive client and GUI
+  hosts: quantum
+  gather_facts: false
+
+  pre_tasks:
+    - name: Gather facts without escalation
+      ansible.builtin.setup:
+      become: false
+      tags: [always]
+
+    - name: Check for cached sudo credentials
+      ansible.builtin.command: sudo -n true
+      become: false
+      register: od_sudo
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Assert sudo credentials are cached
+      ansible.builtin.assert:
+        that: od_sudo.rc == 0
+        fail_msg: >-
+          sudo has no cached credentials. Run `sudo -v` and start again within
+          15 minutes (-K does not work with sudo-rs; see ansible.cfg).
+      tags: [always]
+
+  roles:
+    - role: onedrive
+      tags: [onedrive]

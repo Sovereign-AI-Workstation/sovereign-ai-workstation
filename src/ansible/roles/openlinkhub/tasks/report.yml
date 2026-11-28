@@ -1,0 +1,39 @@
+---
+# A dry run must not read like a finished one. The 2026-10-02 session printed
+# the full "what to do next" block after a --check run, and the next thing that
+# happened was a curl to a port nothing was listening on.
+- name: Say plainly that nothing was written
+  ansible.builtin.debug:
+    msg:
+      - "CHECK MODE — nothing was written to {{ inventory_hostname }}."
+      - "The diff above is what WOULD change. The service was not enabled or"
+      - "started, and the verification steps were skipped, so there is nothing"
+      - "listening on {{ openlinkhub_listen_address }}:{{ ports.openlinkhub }} yet."
+      - ""
+      - "To apply:  sudo -v && ansible-playbook playbooks/openlinkhub.yml -e confirm_apply=true"
+  when: ansible_check_mode
+  tags: [always]
+
+- name: What to do next
+  ansible.builtin.debug:
+    msg:
+      - "WebUI:    http://{{ openlinkhub_listen_address }}:{{ ports.openlinkhub }}/"
+      - "Unit:     systemctl status {{ openlinkhub_unit_name }}"
+      - "Logs:     journalctl -u {{ openlinkhub_unit_name }} -n 50 --no-pager"
+      - "          {{ openlinkhub_prefix }}/stdout.log"
+      - "Runbook:  Automation/openlinkhub-install-runbook.md"
+      - ""
+      - "No re-login is needed: the daemon runs as {{ openlinkhub_service_user }}, and"
+      - "nobody was added to a group."
+      - ""
+      - "Still manual, and not declarable here: fan curves, pump mode and lighting"
+      - "live in {{ openlinkhub_prefix }}/database and are built in the WebUI. Check"
+      - "whether the September profiles survived before rebuilding them, and record"
+      - "the device strings the daemon reports in runbook §5 — they replace the"
+      - "invented TITAN_360_RX_FAN_1 names in handbook Ch 5 §5B."
+      - ""
+      - "Rollback: systemctl disable --now {{ openlinkhub_unit_name }}; the release"
+      - "files under {{ openlinkhub_prefix }} and the state beside them are untouched"
+      - "by that. Runbook §9 has the full sequence."
+  when: not ansible_check_mode
+  tags: [always]

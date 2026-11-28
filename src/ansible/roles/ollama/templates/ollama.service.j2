@@ -1,0 +1,60 @@
+# {{ ansible_managed }}
+# Rendered by roles/ollama. Do not edit on the host.
+[Unit]
+Description=Ollama Sovereign Local AI Inference Service
+# /srv/projects is ntfs3 with nofail. Without this the daemon starts on an
+# empty mount point when the Projects disk is late or missing, creates
+# blobs/ and manifests/ on the root disk and serves an empty model list.
+# With it, the unit waits for the mount and fails if the mount fails.
+RequiresMountsFor={{ ollama_models_dir }}
+# No network-online.target (2026-10-22, BOOT-1): the daemon listens on loopback
+# and serves from {{ ollama_models_dir }}; only pulls need the network, and those
+# run from `make`, long after boot. Ordering it after network-online made the
+# desktop wait for Wi-Fi association (60 s on 22 Oct), because
+# openclaw-gateway.service and multi-user.target are ordered after Ollama.
+# Validates /etc/default/ollama (loopback-only listener, sane values) before
+# the daemon starts. A separate unit, because AppArmorProfile= below would put
+# an ExecStartPre= script under the enforced ollama profile. A failed check
+# fails this unit's start job (fail closed).
+Requires=ollama-env-check.service
+After=ollama-env-check.service
+
+[Service]
+Type=simple
+# Configuration lives in /etc/default/ollama (operator-editable, no secrets).
+# No '-' prefix: a missing file fails the start instead of running on defaults.
+EnvironmentFile=/etc/default/ollama
+# DeviceAllow takes device nodes or classes. /dev/dri is a directory, which
+# systemd skips, leaving the render nodes outside the allow list; char-drm
+# covers /dev/dri/card* and /dev/dri/renderD*.
+DeviceAllow=/dev/kfd rw
+DeviceAllow=char-drm rw
+ExecStart=/usr/local/bin/ollama serve
+# Confinement is attached here, not by path, so only the daemon and its
+# llama-server children run under it. No '-' prefix: if the profile is not
+# loaded the unit fails to start instead of running unconfined.
+AppArmorProfile={{ ollama_apparmor_profile }}
+{% if ollama_run_unprivileged %}
+# D2 resolved: uid differs from the mount's uid={{ admin_uid }}, so write access
+# to {{ ollama_models_dir }} comes from membership of {{ quantum_group }}
+# (gid {{ quantum_gid }}) plus the group-write masks on that ntfs3 volume.
+User=ollama
+Group=ollama
+SupplementaryGroups={{ quantum_group }} render video
+Environment="HOME={{ ollama_home }}"
+ProtectSystem=strict
+ProtectHome=tmpfs
+ReadWritePaths={{ ollama_models_dir }} {{ ollama_home }}
+NoNewPrivileges=true
+{% else %}
+# D2 OPEN: root. Set ollama_run_unprivileged=true only together with
+# playbooks/storage.yml — see the assertion in tasks/main.yml.
+User=root
+Group=render
+{% endif %}
+Restart=always
+RestartSec=3
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=multi-user.target

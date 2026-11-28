@@ -1,0 +1,392 @@
+---
+# Restores the release files under {{ openlinkhub_prefix }} without touching the
+# state that lives beside them. Upstream's remote-install.sh is curl-pipe-bash
+# into $HOME at whatever the newest release happens to be; these are the same
+# steps, pinned, declared and re-runnable, against the /opt layout this host
+# already uses.
+
+- name: Read the installed version stamp
+  ansible.builtin.slurp:
+    src: "{{ openlinkhub_version_stamp }}"
+  register: olh_stamp
+  failed_when: false
+  changed_when: false
+
+- name: Record what is installed
+  ansible.builtin.set_fact:
+    olh_installed_version: >-
+      {{ (olh_stamp.content | b64decode | trim) if (olh_stamp.content is defined) else '' }}
+
+- name: Check whether the database seed pass has completed for this version
+  ansible.builtin.stat:
+    path: "{{ openlinkhub_database_seed_stamp | trim }}"
+  register: olh_seed_stamp
+  changed_when: false
+
+# The binary went missing while the stamp (if any) stayed. Version alone is not
+# enough to decide whether to extract.
+- name: Decide whether the release needs unpacking
+  ansible.builtin.set_fact:
+    olh_needs_install: >-
+      {{ openlinkhub_use_latest | bool
+         or olh_installed_version != openlinkhub_version
+         or not (olh_binary_stat.exists | default(false)) }}
+
+# Either pass needs the tarball, and they are independent: a host can be at the
+# pinned version with the binary in place and still be missing database/rgb.json
+# — which is precisely the state the 2026-10-02 session left behind. Resolving
+# the release only for the install pass left olh_tarball_url undefined under the
+# seed pass and failed the run.
+- name: Decide whether the release has to be fetched at all
+  ansible.builtin.set_fact:
+    olh_needs_seeds: "{{ not (olh_seed_stamp.stat.exists | default(false)) }}"
+    olh_needs_release: >-
+      {{ (olh_needs_install | bool)
+         or not (olh_seed_stamp.stat.exists | default(false)) }}
+
+- name: Resolve the release metadata
+  ansible.builtin.uri:
+    url: >-
+      {{ openlinkhub_api_base }}/{{ 'latest' if openlinkhub_use_latest | bool
+         else 'tags/' ~ openlinkhub_version }}
+    return_content: true
+  register: olh_release
+  check_mode: false
+  when: olh_needs_release | bool
+
+- name: Fix the target version and the tarball URL
+  ansible.builtin.set_fact:
+    olh_target_version: "{{ olh_release.json.tag_name }}"
+    olh_tarball_url: >-
+      {{ olh_release.json.assets | selectattr('name', 'search', '\.tar\.gz$')
+         | map(attribute='browser_download_url') | first | default('') }}
+  when: olh_release is not skipped
+
+- name: Assert the release carries a tarball
+  ansible.builtin.assert:
+    that: olh_tarball_url | length > 0
+    fail_msg: >-
+      No .tar.gz asset on {{ openlinkhub_repo }} release
+      {{ 'latest' if openlinkhub_use_latest | bool else openlinkhub_version }}.
+      Upstream has changed its asset naming; correct openlinkhub_version or the
+      selector in this task rather than falling back to something else silently.
+  when: olh_release is not skipped
+
+- name: Create the openlinkhub group
+  ansible.builtin.group:
+    name: "{{ openlinkhub_service_group }}"
+    gid: "{{ openlinkhub_gid }}"
+    system: true
+    state: present
+
+# A service account, not a login. Its home is the install prefix because the
+# daemon writes its database there.
+- name: Create the openlinkhub service account
+  ansible.builtin.user:
+    name: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    groups: "{{ openlinkhub_gpu_groups }}"
+    append: true
+    home: "{{ openlinkhub_prefix }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+    system: true
+    state: present
+  register: olh_account
+  notify: restart-openlinkhub
+
+# Check mode only. On a fresh host the account above is reported as created but
+# does not exist, so every later task that sets owner: to it fails with "failed
+# to look up user". Nothing past this point can be planned honestly without the
+# account, so stop this host here and say so, rather than fake the owner.
+- name: Note that the rest of the install cannot be planned yet
+  ansible.builtin.debug:
+    msg: >-
+      check mode: {{ openlinkhub_service_user }} does not exist yet, so the
+      install, config and service tasks cannot be planned. They run on apply
+      (make openlinkhub).
+  when: ansible_check_mode and olh_account is changed
+
+- name: Stop planning this host until the account exists
+  ansible.builtin.meta: end_host
+  when: ansible_check_mode and olh_account is changed
+
+- name: Create the install prefix
+  ansible.builtin.file:
+    path: "{{ openlinkhub_prefix }}"
+    state: directory
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    mode: "0755"
+
+# --- adopt restored state ------------------------------------------------------
+# After a reinstall the state comes back from the Phase 9 harvest owned by root
+# (the account did not exist when it was restored). The daemon runs as the
+# service account and writes config.json and database/, so hand the state to it.
+# Only the state paths: the release files are owned by the unarchive below.
+- name: Look for restored state
+  ansible.builtin.stat:
+    path: "{{ openlinkhub_prefix }}/{{ item }}"
+  loop: "{{ openlinkhub_state_paths }}"
+  register: olh_state
+  changed_when: false
+
+- name: Hand restored state to the service account
+  ansible.builtin.file:
+    path: "{{ item.stat.path }}"
+    state: "{{ 'directory' if item.stat.isdir else 'file' }}"
+    recurse: "{{ item.stat.isdir }}"
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+  loop: "{{ olh_state.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  notify: restart-openlinkhub
+
+# config.json, database/, dashboard.json and display.json are excluded: they are
+# this host's state, not the release's. database/ in particular holds the fan
+# curves and per-device profiles.
+# --strip-components=1 drops the archive's top-level directory, so its contents
+# land directly in the prefix whatever that directory is called. Without it the
+# install depends on an undocumented name and a wrong guess scatters files into
+# /opt.
+- name: Unpack the release into the prefix, preserving state
+  ansible.builtin.unarchive:
+    src: "{{ olh_tarball_url }}"
+    remote_src: true
+    dest: "{{ openlinkhub_prefix }}"
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    exclude: "{{ openlinkhub_state_paths }}"
+    extra_opts: ["--strip-components=1"]
+  when: olh_needs_install | bool
+  notify: restart-openlinkhub
+
+# --- the release's own files inside database/ --------------------------------
+# Second pass, because the first deliberately excluded database/ to protect the
+# September profiles. force:false is the whole point: it fills in what the
+# release ships and never overwrites what is already there.
+- name: Stage the release to recover its database seeds
+  ansible.builtin.tempfile:
+    state: directory
+    prefix: openlinkhub-seed-
+  register: olh_stage
+  when: olh_needs_seeds | bool
+
+- name: Unpack the release into staging
+  ansible.builtin.unarchive:
+    src: "{{ olh_tarball_url }}"
+    remote_src: true
+    dest: "{{ olh_stage.path }}"
+    extra_opts: ["--strip-components=1"]
+  when: olh_stage is not skipped
+
+- name: Find the release's database files
+  ansible.builtin.find:
+    paths: "{{ olh_stage.path }}/database"
+    recurse: true
+    file_type: file
+  register: olh_seeds
+  when: olh_stage is not skipped
+
+# copy does not create missing parents. The release ships keyboard/, language/,
+# lcd/images/, nexus/, external/, xeneon/ and motherboard/, none of which exist
+# in a database/ that predates them, so the tree has to be laid down first.
+# file: state=directory creates intermediates, so walk order does not matter.
+- name: Find the release's database directories
+  ansible.builtin.find:
+    paths: "{{ olh_stage.path }}/database"
+    recurse: true
+    file_type: directory
+  register: olh_seed_dirs
+  when: olh_stage is not skipped
+
+- name: Create the release's database directories
+  ansible.builtin.file:
+    path: "{{ openlinkhub_prefix }}/database/{{ item.path | relpath(olh_stage.path ~ '/database') }}"
+    state: directory
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    mode: "0755"
+  loop: "{{ olh_seed_dirs.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | relpath(olh_stage.path ~ '/database') }}"
+
+- name: Install missing database files without touching existing profiles
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ openlinkhub_prefix }}/database/{{ item.path | relpath(olh_stage.path ~ '/database') }}"
+    remote_src: true
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    mode: "0644"
+    force: false
+  loop: "{{ olh_seeds.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | relpath(olh_stage.path ~ '/database') }}"
+  notify: restart-openlinkhub
+
+- name: Remove the staging directory
+  ansible.builtin.file:
+    path: "{{ olh_stage.path }}"
+    state: absent
+  when: olh_stage is not skipped
+
+# Written last. Everything above it has to succeed for this to exist, so an
+# interrupted pass leaves no stamp and the next run repeats it.
+- name: Stamp the completed database seed pass
+  ansible.builtin.copy:
+    content: "{{ openlinkhub_version }}\n"
+    dest: "{{ openlinkhub_database_seed_stamp | trim }}"
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    mode: "0644"
+  when: olh_stage is not skipped
+
+- name: Assert the seed the daemon panics without is now present
+  ansible.builtin.stat:
+    path: "{{ openlinkhub_database_seed_marker }}"
+  register: olh_seed_after
+
+- name: Fail if the RGB seed is still missing
+  ansible.builtin.assert:
+    that: olh_seed_after.stat.exists | default(false) or ansible_check_mode
+    fail_msg: >-
+      {{ openlinkhub_database_seed_marker }} is still absent. OpenLinkHub panics
+      at rgb.Init() without it. The release's database/ layout has changed —
+      list the tarball and correct openlinkhub_database_seed_marker.
+
+- name: Re-stat the binary
+  ansible.builtin.stat:
+    path: "{{ openlinkhub_binary }}"
+  register: olh_bin
+
+- name: Fail if the archive layout changed
+  ansible.builtin.assert:
+    that: olh_bin.stat.exists | default(false) or ansible_check_mode
+    fail_msg: >-
+      {{ openlinkhub_binary }} is still missing after extraction. With
+      --strip-components=1 the archive's contents should land directly in
+      {{ openlinkhub_prefix }}, so either the archive now nests the binary one
+      level deeper or the asset is not what it was. List the tarball before
+      changing anything — do not point the unit at a guessed path.
+
+- name: Make the binary executable
+  ansible.builtin.file:
+    path: "{{ openlinkhub_binary }}"
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    mode: "0755"
+  when: olh_bin.stat.exists | default(false)
+
+# A prebuilt binary, so its runtime libraries are this host's problem. Upstream
+# lists libudev and PipeWire among the build dependencies; a missing one shows
+# up as the daemon exiting immediately, which looks the same from systemd as a
+# dozen other faults.
+- name: Check the binary's dynamic links
+  ansible.builtin.shell: "ldd {{ openlinkhub_binary }} 2>&1 | grep 'not found' || true"
+  args:
+    executable: /bin/bash
+  register: olh_ldd
+  changed_when: false
+  check_mode: false
+  when: olh_bin.stat.exists | default(false)
+
+- name: Assert every shared library the binary needs is present
+  ansible.builtin.assert:
+    that: (olh_ldd.stdout | default('') | trim | length) == 0
+    fail_msg: >-
+      {{ openlinkhub_binary }} has unresolved shared libraries and cannot start:
+      {{ olh_ldd.stdout | default('') | trim }}
+      Install them before re-running — libudev1 and libpipewire-0.3-0 cover the
+      usual two on Kubuntu.
+  when:
+    - olh_bin.stat.exists | default(false)
+    - not ansible_check_mode
+
+# Installed UNMODIFIED. Upstream ships OWNER="openlinkhub", which is exactly
+# right for a service-account install; the GROUP= rewrite remote-install.sh does
+# is only needed when the daemon runs as a login user.
+- name: Install the udev rules
+  ansible.builtin.copy:
+    src: "{{ openlinkhub_udev_src }}"
+    dest: "{{ openlinkhub_udev_rule }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  when: olh_bin.stat.exists | default(false)
+  notify: udev-reload
+
+- name: Count the rules that hand devices to the service account
+  ansible.builtin.shell: "grep -c 'OWNER=\"{{ openlinkhub_service_user }}\"' {{ openlinkhub_udev_rule }} || true"
+  args:
+    executable: /bin/bash
+  register: olh_udev_owner
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: olh_bin.stat.exists | default(false)
+
+- name: Assert the udev rules hand the devices to the service account
+  ansible.builtin.assert:
+    that: (olh_udev_owner.stdout | default('0') | trim | int) > 0
+    fail_msg: >-
+      {{ openlinkhub_udev_rule }} contains no OWNER="{{ openlinkhub_service_user }}"
+      lines. The daemon runs as that account and will not be able to open the
+      Corsair HID nodes. If the rules were rewritten to GROUP= by a previous
+      remote-install.sh run, reinstall them from {{ openlinkhub_udev_src }}.
+  when:
+    - olh_bin.stat.exists | default(false)
+    - not ansible_check_mode
+
+- name: Stamp the installed version
+  ansible.builtin.copy:
+    content: "{{ olh_target_version | default(openlinkhub_version) }}\n"
+    dest: "{{ openlinkhub_version_stamp }}"
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    mode: "0644"
+  when: olh_bin.stat.exists | default(false)
+
+# --- rotated logs -------------------------------------------------------------
+# A retention policy, not a one-off wipe: a later run can never delete logs you
+# still need. The September archives are weeks old and go on the first run.
+# stdout.log itself belongs to the daemon and is left alone.
+- name: Find rotated logs past the retention window
+  ansible.builtin.find:
+    paths: "{{ openlinkhub_prefix }}"
+    patterns: "{{ openlinkhub_rotated_log_glob }}"
+    age: "{{ openlinkhub_keep_rotated_logs_days }}d"
+    age_stamp: mtime
+  register: olh_old_logs
+  when: openlinkhub_purge_rotated_logs | bool
+
+- name: Remove rotated logs past the retention window
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ olh_old_logs.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when: openlinkhub_purge_rotated_logs | bool
+
+# H11. Separate from upstream's 99-openlinkhub.rules, which assigns ownership.
+# This one only inhibits autosuspend, and is ours rather than upstream's, so a
+# version bump cannot quietly drop it.
+- name: Keep the Corsair devices out of USB autosuspend
+  ansible.builtin.copy:
+    src: 90-corsair-usb-power.rules
+    dest: "{{ openlinkhub_usb_power_rule }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: openlinkhub_pin_usb_power | bool
+  notify: udev-reload
+
+- name: Remove the autosuspend rule when it is turned off
+  ansible.builtin.file:
+    path: "{{ openlinkhub_usb_power_rule }}"
+    state: absent
+  when: not (openlinkhub_pin_usb_power | bool)
+  notify: udev-reload

@@ -1,0 +1,38 @@
+---
+# Local speech service: Speaches (speaches-ai/speaches), OpenAI-compatible
+# /v1/audio/transcriptions (faster-whisper) and /v1/audio/speech (Kokoro).
+# Rootless Quadlet for admin_user, CPU only, published on 127.0.0.1 only, no
+# egress after a one-time warm-up. Closes MOD-1. Added 2026-10-16.
+# Status: UNTESTED on quantum.
+#
+# Why CPU: the default chat model holds ~17-20 GiB of the 20.6 GiB usable VRAM
+# (MOD-4), CTranslate2 has no ROCm build, and a 5900X runs whisper turbo int8
+# and Kokoro-82M fast enough for source transcription and podcasts.
+#
+# Why no egress: Speaches has a chat/realtime path that calls
+# CHAT_COMPLETION_BASE_URL, and its /v1/models POST downloads from Hugging Face
+# at a loopback client's request. The Internal=true network is the control.
+# Speech never goes to a cloud model (proposed rule, Operator Reference §4.1).
+
+# ext4 datalake (optional mount), as for Lemonade. Not /srv/projects (ntfs3,
+# uid=1000, H1); not a named volume (graphroot, H10).
+speech_root: /srv/datalake/speech
+
+# Container side. The image runs as `ubuntu` (uid 1000); keep-id maps
+# admin_user onto it, so the bind mount stays admin_user's.
+speech_network: speech
+speech_container_port: 8000
+speech_hf_cache: /home/ubuntu/.cache/huggingface/hub
+
+# faster-whisper on CPU. 8 of 12 cores: leaves the gateway, Presidio and the
+# desktop responsive during a long transcription.
+speech_whisper_compute_type: int8
+speech_whisper_cpu_threads: 8
+# Seconds a model stays loaded after its last use (Speaches default 300).
+speech_model_ttl: 300
+
+# Smoke test: TTS renders this, STT must hear speech_smoke_expect in it.
+speech_smoke_text: "The quick brown fox jumps over the lazy dog."
+speech_smoke_expect: fox
+
+speech_warmup_timeout: 3600

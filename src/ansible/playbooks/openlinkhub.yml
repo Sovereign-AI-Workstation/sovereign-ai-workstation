@@ -1,0 +1,72 @@
+---
+# GUARDED: installs udev rules, stops and disables OpenRGB, and enables linger
+# for the admin user. Never part of site.yml.
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/openlinkhub.yml -e confirm_apply=true
+#   ansible-playbook playbooks/openlinkhub.yml -e confirm_apply=true
+#
+# Not a boundary service: the daemon binds 127.0.0.1:27003, gets no Caddy site
+# block and no hostname, and carries nothing to a cloud model.
+#
+# One run is enough. The daemon runs as the dedicated openlinkhub system account,
+# which the role creates if it is missing (the 2026-10 reinstall), so no change
+# to a login user's groups and no re-login is needed. Under --check on a host
+# without the account, the plan stops after the account task (see install.yml).
+#
+# It adopts what is on the host rather than installing beside it:
+# /opt/OpenLinkHub keeps its config.json, dashboard.json, display.json and
+# database/ — the fan curves and device profiles are in that database.
+#
+# Replaces handbook Ch 5 §5 and the OpenLinkHub block in
+# src/sovereign-workstation-setup/new_sovereign-workstation-setup.yml, both of
+# which are generated draft. See Automation/openlinkhub-install-runbook.md §1.
+- name: Corsair iCUE LINK fan, pump and lighting control
+  hosts: quantum
+  # Facts are gathered unprivileged in pre_tasks instead. ansible.cfg sets
+  # become=true for the whole tree, which otherwise escalates the setup module
+  # too, so an expired sudo timestamp fails the run at "Gathering Facts" with
+  # "MODULE FAILURE: No start of json char found" and no hint of the cause.
+  # Nothing this role reads from facts needs root.
+  gather_facts: false
+
+  pre_tasks:
+    - name: Gather facts without escalation
+      ansible.builtin.setup:
+      become: false
+      tags: [always]
+
+    # sudo-rs caches for 15 minutes. Checked here so the run stops with a
+    # sentence you can act on rather than inside a module's stderr.
+    - name: Check for cached sudo credentials
+      ansible.builtin.command: sudo -n true
+      become: false
+      register: olh_sudo
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Assert sudo credentials are cached
+      ansible.builtin.assert:
+        that: olh_sudo.rc == 0
+        fail_msg: >-
+          sudo has no cached credentials, so every escalated task in this run
+          would fail. Run `sudo -v` in this shell and start the playbook again
+          within 15 minutes. -K does not work here: Kubuntu 26.04 ships sudo-rs,
+          which wraps rather than replaces the prompt Ansible passes with -p
+          (see the note in ansible.cfg).
+      tags: [always]
+
+    - name: Refuse to write without an explicit go-ahead
+      ansible.builtin.assert:
+        that: confirm_apply | default(false) | bool
+        fail_msg: >-
+          Re-run with -e confirm_apply=true. This playbook disables OpenRGB and
+          installs udev rules; --check --diff first.
+      when: not ansible_check_mode
+      tags: [always]
+
+  roles:
+    - role: openlinkhub
+      tags: [openlinkhub, thermals, rgb]

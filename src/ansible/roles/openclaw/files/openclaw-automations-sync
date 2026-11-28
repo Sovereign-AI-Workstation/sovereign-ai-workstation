@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Reconcile OpenClaw automations against a declared spec (roles/openclaw).
+
+The spec is a JSON list of jobs. Every job whose name starts with PREFIX is
+owned by this script: it is created when missing, recreated when its stored
+form differs from the spec, and removed when the spec no longer lists it. Jobs
+outside the prefix are reported, never touched.
+
+Usage:
+  openclaw-automations-sync SPEC.json [--check] [--cli CMD]
+
+Output: one JSON object on stdout, {"changed": bool, "created": [...],
+"recreated": [...], "removed": [...], "unmanaged": [...]}. Exit 0 on success,
+1 on any CLI failure (fail closed: nothing half-applied is reported as done).
+
+The CLI defaults to /usr/local/sbin/openclaw-ctl, which runs the OpenClaw CLI
+as the service account with the gateway token. Automation mutations need
+operator.admin, which only that token carries.
+
+Status: tested 2026-10-14 against OpenClaw 2026.10.3 in Claude's sandbox
+(create, list --json, remove). Untested on quantum.
+"""
+import json
+import shlex
+import subprocess
+import sys
+
+PREFIX = "quantum-"
+
+
+def run(cli, args):
+    proc = subprocess.run(cli + args, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr)
+        raise SystemExit(f"openclaw {' '.join(args[:2])} failed (rc={proc.returncode})")
+    return proc.stdout
+
+
+def list_jobs(cli):
+    out = run(cli, ["automations", "list", "--json", "--all"])
+    page = json.loads(out[out.index("{"):])
+    # 2026.10.3 `list` takes no offset flag. A paged answer means jobs this
+    # script cannot see, and reconciling against a partial list could delete
+    # or duplicate jobs, so refuse instead.
+    if page.get("hasMore"):
+        raise SystemExit("automations list is paged; refusing to reconcile a partial list")
+    return page.get("jobs", [])
+
+
+def normalise_stored(job):
+    p = job.get("payload", {})
+    s = job.get("schedule", {})
+    return {
+        "name": job.get("name"),
+        "cron": s.get("expr"),
+        "tz": s.get("tz"),
+        "message": p.get("message"),
+        "model": p.get("model"),
+        "tools": sorted(p.get("toolsAllow") or []),
+        "timeout_seconds": p.get("timeoutSeconds"),
+        "enabled": job.get("enabled", True),
+    }
+
+
+def normalise_spec(job):
+    return {
+        "name": job["name"],
+        "cron": job["cron"],
+        "tz": job.get("tz"),
+        "message": job["message"],
+        "model": job.get("model"),
+        "tools": sorted(job.get("tools") or []),
+        "timeout_seconds": job.get("timeout_seconds"),
+        "enabled": job.get("enabled", True),
+    }
+
+
+def create(cli, job):
+    args = ["automations", "create", job["cron"], job["message"],
+            "--name", job["name"], "--agent", job.get("agent", "main"),
+            "--session", "isolated", "--no-deliver", "--json"]
+    if job.get("tz"):
+        args += ["--tz", job["tz"]]
+    if job.get("model"):
+        args += ["--model", job["model"], "--fallbacks", ""]
+    if job.get("tools") is not None:
+        args += ["--tools", ",".join(job["tools"])]
+    if job.get("timeout_seconds") is not None:
+        args += ["--timeout-seconds", str(job["timeout_seconds"])]
+    if not job.get("enabled", True):
+        args += ["--disabled"]
+    run(cli, args)
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0].startswith("-"):
+        raise SystemExit(__doc__)
+    spec_path, check = argv[0], "--check" in argv
+    cli = ["/usr/local/sbin/openclaw-ctl"]
+    if "--cli" in argv:
+        cli = shlex.split(argv[argv.index("--cli") + 1])
+
+    spec = json.load(open(spec_path))
+    for job in spec:
+        if not job["name"].startswith(PREFIX):
+            raise SystemExit(f"spec job {job['name']!r} must start with {PREFIX!r}")
+    wanted = {j["name"]: j for j in spec}
+
+    stored = list_jobs(cli)
+    managed = {}
+    for j in stored:
+        if (j.get("name") or "").startswith(PREFIX):
+            managed.setdefault(j["name"], []).append(j)
+    result = {"changed": False, "created": [], "recreated": [], "removed": [],
+              "unmanaged": sorted(j.get("name") or j.get("id") for j in stored
+                                  if not (j.get("name") or "").startswith(PREFIX))}
+
+    # Remove: managed jobs no longer in the spec, duplicates, and drifted ones.
+    for name, jobs in managed.items():
+        keep = None
+        if name in wanted:
+            for j in jobs:
+                if keep is None and normalise_stored(j) == normalise_spec(wanted[name]):
+                    keep = j
+        for j in jobs:
+            if j is keep:
+                continue
+            result["removed" if name not in wanted else "recreated"].append(name)
+            if not check:
+                run(cli, ["automations", "remove", j["id"]])
+        if keep is None and name in wanted:
+            if not check:
+                create(cli, wanted[name])
+            if name not in result["recreated"]:
+                result["recreated"].append(name)
+    for name, job in wanted.items():
+        if name not in managed:
+            result["created"].append(name)
+            if not check:
+                create(cli, job)
+
+    result["recreated"] = sorted(set(result["recreated"]))
+    result["changed"] = bool(result["created"] or result["recreated"] or result["removed"])
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

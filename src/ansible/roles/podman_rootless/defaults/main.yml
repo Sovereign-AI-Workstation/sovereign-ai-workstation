@@ -1,0 +1,10 @@
+---
+# D11. The compose README says /var/lib/containers/sandbox; the monolith says
+# /var/lib/containers/storage. Settle with
+# `podman info --format '{{ "{{" }}.Store.GraphRoot{{ "}}" }}'` before changing.
+# Do not move an existing graphroot without a migration: it holds the hasher keys.
+podman_graphroot: /var/lib/containers/sandbox
+# The volume the graphroot must sit on (vg_plus/containers, LABEL=containers).
+# The role refuses to run while it is not mounted: with nofail in fstab, an
+# unmounted LV would put the store back on the root disk (CNT-1, 2026-10-22).
+podman_graphroot_mount: /var/lib/containers

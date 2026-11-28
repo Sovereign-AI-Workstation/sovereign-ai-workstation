@@ -1,0 +1,67 @@
+---
+# TTS renders speech_smoke_text; STT must hear speech_smoke_expect in it.
+# Included with speech_smoke_base set. Status: UNTESTED on quantum.
+- name: Make a scratch directory for the smoke test
+  become: false
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: speech-smoke
+  register: speech_smoke_dir
+
+- name: Smoke test
+  become: false
+  block:
+    - name: Text to speech ({{ speech_tts_model }}, voice {{ speech_tts_voice }})
+      ansible.builtin.uri:
+        url: "{{ speech_smoke_base }}/v1/audio/speech"
+        method: POST
+        body_format: json
+        body:
+          model: "{{ speech_tts_model }}"
+          voice: "{{ speech_tts_voice }}"
+          input: "{{ speech_smoke_text }}"
+          response_format: wav
+        dest: "{{ speech_smoke_dir.path }}/smoke.wav"
+        timeout: 600
+        use_proxy: false
+
+    # curl, not ansible.builtin.uri: uri's form-multipart base64-encodes file
+    # parts (Content-Transfer-Encoding: base64, module_utils/urls.py
+    # prepare_multipart). RFC 7578 deprecates that header and Starlette ignores
+    # it, so Speaches received base64 text and answered 415 "Failed to decode
+    # audio" (first make speech, 2026-10-16 08:32).
+    - name: Speech to text ({{ speech_stt_model }})
+      ansible.builtin.command:
+        argv:
+          - curl
+          - --silent
+          - --show-error
+          - --fail-with-body
+          - --noproxy
+          - "*"
+          - --max-time
+          - "600"
+          - --form
+          - "file=@{{ speech_smoke_dir.path }}/smoke.wav;type=audio/wav"
+          - --form
+          - "model={{ speech_stt_model }}"
+          - --form
+          - response_format=json
+          - "{{ speech_smoke_base }}/v1/audio/transcriptions"
+      register: speech_smoke_stt_raw
+      changed_when: false
+
+    - name: Parse the transcription
+      ansible.builtin.set_fact:
+        speech_smoke_stt: {json: "{{ speech_smoke_stt_raw.stdout | from_json }}"}
+
+    - name: Assert the round trip
+      ansible.builtin.assert:
+        that: speech_smoke_expect | lower in (speech_smoke_stt.json.text | default('') | lower)
+        fail_msg: "STT heard '{{ speech_smoke_stt.json.text | default('nothing') }}', expected '{{ speech_smoke_expect }}'"
+        success_msg: "Round trip ok: '{{ speech_smoke_stt.json.text }}'"
+  always:
+    - name: Remove the scratch directory
+      ansible.builtin.file:
+        path: "{{ speech_smoke_dir.path }}"
+        state: absent

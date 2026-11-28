@@ -1,0 +1,35 @@
+---
+# Lemonade Server (lemonade-sdk), used for image generation only (sd-cpp).
+# Rootless Quadlet for admin_user, published on 127.0.0.1 only, no egress after
+# warm-up. Added 2026-10-15. Status: UNTESTED on quantum.
+#
+# Why no egress: Lemonade can route requests to cloud providers
+# (cloud_providers, LEMONADE_<PROVIDER>_API_KEY, POST /v1/cloud/auth with an
+# Anthropic wire format), and any loopback client can configure that at runtime
+# because the API has no auth here. That would bypass the gateway (invariant 1).
+# The internal network is the control; config.json alone is not.
+
+# ext4 (sda3), optional mount in workstation-init, so the unit carries
+# RequiresMountsFor and the role asserts the mount. Not /srv/projects (ntfs3,
+# uid=1000, H1); not a named volume (graphroot, H10).
+lemonade_root: /srv/datalake/lemonade
+
+# The image model the warm-up pulls and the smoke test renders with.
+lemonade_model: SDXL-Turbo
+lemonade_smoke_size: 512x512
+lemonade_smoke_prompt: "a single lemon on a white table, studio light"
+
+# sd-cpp backend: rocm | vulkan | cpu. gfx1100 is not confirmed for the ROCm
+# build; if the smoke test fails on rocm, set vulkan and re-run.
+lemonade_sdcpp_backend: rocm
+
+# Podman network with Internal=true: no route out of the container.
+lemonade_network: lemonade
+lemonade_container_port: 13305
+
+# VRAM the play expects to need (ESTIMATE for SDXL-Turbo at 512x512, not
+# measured). The play refuses to start if Ollama already holds more than
+# gpu_vram_usable_gib minus this.
+lemonade_vram_need_gib: 8
+
+lemonade_warmup_timeout: 3600

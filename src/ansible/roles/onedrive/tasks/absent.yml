@@ -1,0 +1,57 @@
+---
+# Rollback. Synced files under each sync_dir are never deleted by this role.
+
+- name: Remove OneDriveGUI autostart
+  become: false
+  ansible.builtin.file:
+    path: "{{ onedrive_home }}/.config/autostart/OneDriveGUI.desktop"
+    state: absent
+
+- name: Stop OneDriveGUI and its client processes
+  become: false
+  ansible.builtin.command:
+    argv: [bash, -c, "pkill -u {{ admin_user }} -f '{{ onedrivegui_appimage }}' || true; pkill -u {{ admin_user }} -x onedrive || true"]
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Remove OneDriveGUI
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /usr/local/share/applications/OneDriveGUI.desktop
+    - /usr/share/pixmaps/OneDriveGUI.png
+    - /usr/local/bin/OneDriveGUI
+    - "{{ onedrivegui_dir }}"
+
+- name: Remove the client
+  ansible.builtin.apt:
+    name: onedrive
+    state: absent
+
+- name: Remove the repository, pin and key
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/apt/sources.list.d/onedrive-obs.sources
+    - /etc/apt/preferences.d/onedrive-obs.pref
+    - "{{ onedrive_keyring }}"
+    - /var/cache/onedrive-obs
+
+- name: Remove client and GUI configuration, refresh tokens included
+  become: false
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ onedrive_home }}/.config/onedrive"
+    - "{{ onedrive_home }}/.config/onedrive-gui"
+    - "{{ onedrive_home }}/.local/state/onedrive-gui"
+  when: onedrive_purge_user_data | bool
+
+- name: Report what was kept
+  ansible.builtin.debug:
+    msg: >-
+      Kept: {{ onedrive_profiles_resolved | map(attribute='sync_dir_abs') | join(', ') }}
+      {{ '' if onedrive_purge_user_data | bool else 'and ~/.config/onedrive{,-gui} (refresh tokens; -e onedrive_purge_user_data=true to remove, then revoke the app at account.microsoft.com)' }}.

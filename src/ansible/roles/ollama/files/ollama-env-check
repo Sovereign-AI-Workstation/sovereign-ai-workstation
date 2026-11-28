@@ -1,0 +1,29 @@
+#!/bin/bash
+# /usr/local/libexec/ollama-env-check — managed by roles/ollama.
+# Status: UNTESTED on quantum.
+# Run by ollama-env-check.service before ollama.service. Fail closed.
+set -euo pipefail
+
+fail() { echo "ollama-env-check: $*" >&2; exit 78; }   # 78 = EX_CONFIG
+
+host="${OLLAMA_HOST:-}"
+re='^(127\.0\.0\.1|\[::1\]):([0-9]{1,5})$'
+[[ "$host" =~ $re ]] \
+  || fail "OLLAMA_HOST='${host}' refused: must be 127.0.0.1:PORT or [::1]:PORT (loopback only, port mandatory). Editing this rule is a deliberate change to Invariant 3."
+port="${BASH_REMATCH[2]}"
+(( 10#$port >= 1 && 10#$port <= 65535 )) || fail "port ${port} out of range"
+
+[[ -n "${OLLAMA_MODELS:-}" ]] || fail "OLLAMA_MODELS is empty"
+[[ -d "$OLLAMA_MODELS" ]]     || fail "OLLAMA_MODELS='${OLLAMA_MODELS}' is not a directory"
+
+if [[ -n "${OLLAMA_CONTEXT_LENGTH:-}" ]]; then
+  [[ "$OLLAMA_CONTEXT_LENGTH" =~ ^[0-9]+$ ]] && (( 10#$OLLAMA_CONTEXT_LENGTH >= 512 )) \
+    || fail "OLLAMA_CONTEXT_LENGTH='${OLLAMA_CONTEXT_LENGTH}' must be an integer >= 512"
+fi
+
+if [[ -n "${OLLAMA_PRELOAD_MODEL:-}" ]]; then
+  [[ "$OLLAMA_PRELOAD_MODEL" =~ ^[A-Za-z0-9._:/-]+$ ]] || fail "OLLAMA_PRELOAD_MODEL has illegal characters"
+  [[ "$OLLAMA_PRELOAD_MODEL" != claude-* ]] || fail "OLLAMA_PRELOAD_MODEL must not match the claude-* cloud namespace"
+fi
+
+echo "ollama-env-check: OK (${host}, models=${OLLAMA_MODELS})"

@@ -1,0 +1,6 @@
+/llm-hasher
+/llm-hasher.exe
+vault.db
+vault.db-*
+*.key
+*.token-secret

@@ -1,0 +1,39 @@
+---
+- name: Check config.ini exists
+  ansible.builtin.stat:
+    path: "{{ howdy_config_file }}"
+  register: howdy_config_stat
+
+- name: Set the managed config.ini keys
+  community.general.ini_file:
+    path: "{{ howdy_config_file }}"
+    section: "{{ item.section }}"
+    option: "{{ item.option }}"
+    value: "{{ item.value }}"
+    owner: root
+    group: root
+    mode: "0644"
+    create: false
+  loop: "{{ howdy_config }}"
+  loop_control:
+    label: "{{ item.section }}.{{ item.option }} = {{ item.value }}"
+  when: howdy_config_stat.stat.exists
+
+# Root owns the models; `sudo howdy add` writes them. The setgid group lets the
+# screen locker, which runs Howdy as the user, read the user's model. Nobody
+# else on the host (service accounts included) can read face embeddings.
+- name: Create the models directory
+  ansible.builtin.file:
+    path: "{{ howdy_models_dir }}"
+    state: directory
+    owner: root
+    group: "{{ admin_user }}"
+    mode: "02750"
+
+- name: Create the log directory (snapshots, when enabled)
+  ansible.builtin.file:
+    path: "{{ howdy_log_path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"

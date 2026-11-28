@@ -1,0 +1,15 @@
+---
+# H5 / Risk Register §1. /tmp is tmpfs; with no size= the kernel caps it at
+# 50 % of RAM (15.6 GiB on this 32 GiB host, findmnt 2026-10-03), and the cap
+# moves with any RAM change. This pins it. Operator's choice (2026-10-15,
+# confirmed 2026-10-21). A ceiling, not a reservation: tmpfs holds RAM only for
+# what is written. It does not by itself remove the OOM path in §1 — a full
+# /tmp still competes with Ollama spill, Presidio and the JVMs.
+#
+# An absolute size (16G, 8G). Not a percentage: the live check compares bytes.
+tmp_size: 16G
+
+# The whole fstab row. This role is the only owner of the /tmp line
+# (moved out of storage_identity 2026-10-21; that role is blocked in the
+# Makefile until it is rewritten under reinstall runbook 0.3).
+tmp_fstab_opts: "defaults,noatime,size={{ tmp_size }},mode=1777"

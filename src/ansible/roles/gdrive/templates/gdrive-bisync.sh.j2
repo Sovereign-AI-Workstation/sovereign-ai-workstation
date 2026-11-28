@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# {{ ansible_managed }}
+# Two-way sync of {{ gdrive_sync_dir_abs }} with {{ gdrive_remote }}:{{ gdrive_remote_path }}
+# (roles/gdrive). Run by gdrive-bisync.service; safe to run by hand.
+# The first run (no bisync state yet) is a --resync, which never deletes.
+set -euo pipefail
+
+RCLONE={{ rclone_bin | quote }}
+LOCAL={{ gdrive_sync_dir_abs | quote }}
+REMOTE={{ (gdrive_remote ~ ':' ~ gdrive_remote_path) | quote }}
+WORKDIR="${XDG_STATE_HOME:-$HOME/.local/state}/gdrive-bisync/work"
+
+# Fail closed: without the bind, LOCAL is an empty immutable directory, and a
+# sync against it would look like "delete everything".
+mountpoint -q "$LOCAL" || { echo "gdrive-bisync: $LOCAL is not mounted; refusing" >&2; exit 1; }
+"$RCLONE" listremotes | grep -qxF {{ (gdrive_remote ~ ':') | quote }} \
+  || { echo "gdrive-bisync: remote {{ gdrive_remote }}: missing; run 'rclone config'" >&2; exit 1; }
+
+mkdir -p -m 0700 "$WORKDIR"
+
+args=(
+  bisync "$LOCAL" "$REMOTE"
+  --workdir "$WORKDIR"
+  --resilient --recover --max-lock 2m
+  --conflict-resolve {{ gdrive_conflict_resolve | quote }} --conflict-loser num
+  --create-empty-src-dirs
+  --max-delete {{ gdrive_max_delete_percent | int }}
+  --skip-links
+  --fast-list
+{% if gdrive_skip_gdocs | bool %}
+  --drive-skip-gdocs
+{% endif %}
+{% if gdrive_skip_shortcuts | bool %}
+  --drive-skip-shortcuts
+{% endif %}
+{% for a in gdrive_extra_args %}
+  {{ a | quote }}
+{% endfor %}
+  --stats-one-line --stats 0 -v --color NEVER
+)
+
+if ! compgen -G "$WORKDIR/*.path1.lst" >/dev/null; then
+  echo "gdrive-bisync: no bisync state in $WORKDIR; first run, --resync --resync-mode {{ gdrive_resync_mode }}"
+  args+=(--resync --resync-mode {{ gdrive_resync_mode | quote }})
+fi
+
+exec "$RCLONE" "${args[@]}"

@@ -1,0 +1,15 @@
+---
+# A MoE chat model with every expert in system RAM, served by Ollama's bundled
+# llama-server on 127.0.0.1:11436 beside the GPU instance's chat model
+# (Phase 5, 2026-10-16). NOT part of `make`; run on demand:
+#
+#   make plan-llama-moe    dry run
+#   make llama-moe         guarded: shows the diff and asks
+#
+# Refuses to start while less than llama_moe_vram_needed_gib is free.
+# Rollback: ansible-playbook -K playbooks/llama-moe.yml -e llama_moe_state=absent
+# Status: UNTESTED on quantum.
+- name: MoE chat model, experts in RAM
+  hosts: quantum
+  roles:
+    - {role: llama_moe, tags: [llama-moe]}

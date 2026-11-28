@@ -1,0 +1,181 @@
+---
+# ---------- dracut: plymouth and early KMS in the initrd (runbook 0.11) ----------
+# Templated, not copy+content: ansible_managed is injected by the template
+# action plugin only, and is undefined in a task argument.
+- name: dracut drop-in for the boot splash
+  ansible.builtin.template:
+    src: 91-sovereign-plymouth.conf.j2
+    dest: /etc/dracut.conf.d/91-sovereign-plymouth.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Rebuild initramfs
+  tags: [plymouth, dracut]
+
+# ---------- theme files ----------
+- name: Theme directory
+  ansible.builtin.file:
+    path: "{{ sovereign_boot_theme_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  tags: [plymouth]
+
+- name: Theme images
+  ansible.builtin.copy:
+    src: "{{ sovereign_boot_src }}/{{ item }}"
+    dest: "{{ sovereign_boot_theme_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [wheel.png, background-wide.png, background-16x9.png]
+  notify: Rebuild initramfs
+  tags: [plymouth]
+
+- name: Theme script
+  ansible.builtin.copy:
+    src: "{{ sovereign_boot_src }}/sovereign-boot.script"
+    dest: "{{ sovereign_boot_theme_dir }}/{{ sovereign_boot_theme }}.script"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Rebuild initramfs
+  tags: [plymouth]
+
+- name: Theme definition (.plymouth from .plymouth.in)
+  ansible.builtin.copy:
+    content: >-
+      {{ lookup('ansible.builtin.file', sovereign_boot_src ~ '/sovereign-boot.plymouth.in', rstrip=False)
+         | replace('@THEME_NAME@', sovereign_boot_theme)
+         | replace('@THEME_DIR@', sovereign_boot_theme_dir) }}
+    dest: "{{ sovereign_boot_theme_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Rebuild initramfs
+  tags: [plymouth]
+
+# ---------- theme selection: plymouthd.conf wins over the alternative ----------
+- name: Register the theme as a default.plymouth alternative
+  ansible.builtin.command: >-
+    update-alternatives --install /usr/share/plymouth/themes/default.plymouth
+    default.plymouth {{ sovereign_boot_theme_file }} 100
+  when: sovereign_boot_theme_file not in sb_alt.stdout
+  changed_when: true
+  notify: Rebuild initramfs
+  tags: [plymouth]
+
+- name: Select the theme (manual mode)
+  ansible.builtin.command: update-alternatives --set default.plymouth {{ sovereign_boot_theme_file }}
+  when: >-
+    sb_orig.ORIG_ALT_VALUE != sovereign_boot_theme_file or sb_orig.ORIG_ALT_STATUS != 'manual'
+  changed_when: true
+  notify: Rebuild initramfs
+  tags: [plymouth]
+
+- name: Ensure plymouthd.conf has a [Daemon] section
+  ansible.builtin.lineinfile:
+    path: "{{ sovereign_boot_plymouthd_conf }}"
+    line: "[Daemon]"
+    insertbefore: BOF
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+  tags: [plymouth]
+
+- name: Theme= in plymouthd.conf
+  ansible.builtin.lineinfile:
+    path: "{{ sovereign_boot_plymouthd_conf }}"
+    regexp: '^Theme='
+    line: "Theme={{ sovereign_boot_theme }}"
+    insertafter: '^\[Daemon\]'
+    backup: true
+  notify: Rebuild initramfs
+  tags: [plymouth]
+
+# ---------- GRUB ----------
+- name: GRUB mode and hand-off
+  ansible.builtin.lineinfile:
+    path: "{{ sovereign_boot_grub_file }}"
+    regexp: "^{{ item.key }}="
+    line: '{{ item.key }}="{{ item.value }}"'
+    backup: true
+  loop:
+    - { key: GRUB_GFXMODE, value: "{{ sb_resolution }},auto" }
+    - { key: GRUB_GFXPAYLOAD_LINUX, value: keep }
+  loop_control:
+    label: "{{ item.key }}"
+  notify: Update GRUB
+  tags: [grub]
+
+- name: GRUB background image
+  ansible.builtin.copy:
+    src: "{{ sovereign_boot_src }}/background-wide.png"
+    dest: /boot/grub/sovereign-bg.png
+    owner: root
+    group: root
+    mode: "0644"
+  when: sovereign_boot_grub_background | bool
+  notify: Update GRUB
+  tags: [grub]
+
+- name: GRUB_BACKGROUND
+  ansible.builtin.lineinfile:
+    path: "{{ sovereign_boot_grub_file }}"
+    regexp: '^GRUB_BACKGROUND='
+    line: 'GRUB_BACKGROUND="/boot/grub/sovereign-bg.png"'
+    backup: true
+  when: sovereign_boot_grub_background | bool
+  notify: Update GRUB
+  tags: [grub]
+
+- name: Quiet boot tokens on GRUB_CMDLINE_LINUX_DEFAULT
+  ansible.builtin.lineinfile:
+    path: "{{ sovereign_boot_grub_file }}"
+    regexp: '^GRUB_CMDLINE_LINUX_DEFAULT='
+    line: 'GRUB_CMDLINE_LINUX_DEFAULT="{{ sb_new_cmdline }}"'
+    backup: true
+  when: sovereign_boot_quiet | bool
+  notify: Update GRUB
+  tags: [grub]
+
+# ---------- apply, then verify ----------
+- name: Run pending GRUB / initramfs rebuilds now
+  ansible.builtin.meta: flush_handlers
+  tags: [always]
+
+- name: Count theme files, amdgpu and keyfiles in every initrd
+  ansible.builtin.shell: |
+    set -o pipefail
+    for i in /boot/initrd.img-*; do
+      l="$(lsinitrd "$i")"
+      t="$(grep -c 'themes/{{ sovereign_boot_theme }}/{{ sovereign_boot_theme }}\.script' <<<"$l" || true)"
+      a="$(grep -c '/amdgpu\.ko' <<<"$l" || true)"
+      k="$(grep -cE 'cryptsetup-keys|\.key$' <<<"$l" || true)"
+      echo "$(basename "$i") $t $a $k"
+    done
+  args:
+    executable: /bin/bash
+  register: sb_verify
+  changed_when: false
+  when: not ansible_check_mode
+  tags: [verify]
+
+- name: Assert theme and amdgpu in every initrd, and no keyfile in any
+  # Line format: <image> <theme> <amdgpu> <keyfiles>. /boot is not encrypted, so
+  # a data-volume keyfile in an initrd would be that volume's key in plaintext.
+  ansible.builtin.assert:
+    that:
+      - sb_verify.stdout_lines | select('match', '^[^ ]+ 0 ') | list | length == 0
+      - sb_verify.stdout_lines | select('match', '^[^ ]+ [0-9]+ 0 ') | list | length == 0
+      - sb_verify.stdout_lines | reject('match', '.* 0$') | list | length == 0
+    fail_msg: >-
+      initrd check failed (image theme amdgpu keyfiles): {{ sb_verify.stdout_lines }}.
+      Do not reboot; roll back with {{ sovereign_boot_src }}/../uninstall_plymouth_theme.sh
+      and remove /etc/dracut.conf.d/91-sovereign-plymouth.conf
+    success_msg: "theme and amdgpu in {{ sb_verify.stdout_lines | length }} initrd(s), no keyfiles"
+  when: not ansible_check_mode
+  tags: [verify]
+

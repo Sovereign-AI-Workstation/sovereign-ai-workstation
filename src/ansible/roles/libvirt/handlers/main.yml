@@ -1,0 +1,20 @@
+---
+# Stopping libvirtd does not stop running guests (QEMU keeps running; libvirtd
+# reattaches on start). The sockets are restarted so a new SocketMode applies.
+# All three listen on one topic and run in file order.
+- name: Reload systemd units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  listen: Restart libvirtd
+
+- name: Stop libvirtd and its sockets
+  ansible.builtin.command:
+    argv: [systemctl, stop, libvirtd.service, libvirtd.socket, libvirtd-ro.socket, libvirtd-admin.socket]
+  changed_when: true
+  listen: Restart libvirtd
+
+- name: Start libvirtd sockets and daemon
+  ansible.builtin.command:
+    argv: [systemctl, start, libvirtd.socket, libvirtd-ro.socket, libvirtd-admin.socket, libvirtd.service]
+  changed_when: true
+  listen: Restart libvirtd

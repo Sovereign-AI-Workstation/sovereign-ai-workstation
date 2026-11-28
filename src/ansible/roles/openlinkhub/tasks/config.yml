@@ -1,0 +1,64 @@
+---
+# Daemon settings only. Fan curves, pump modes and lighting are held in
+# {{ openlinkhub_prefix }}/database and built in the WebUI — there is nothing to
+# declare here for them, and the handbook's fan_profiles[] schema never existed.
+
+# Types are coerced inside one expression so that to_nice_json emits ints and
+# bools rather than the strings a templated scalar would produce.
+- name: Compose config.json
+  ansible.builtin.set_fact:
+    olh_config: >-
+      {{ openlinkhub_config_defaults | combine({
+           'listenAddress':     openlinkhub_listen_address,
+           'listenPort':        ports.openlinkhub | int,
+           'cpuSensorChip':     openlinkhub_cpu_sensor_chip,
+           'amdGpuIndex':       openlinkhub_amd_gpu_index | int,
+           'amdsmiPath':        openlinkhub_amdsmi_path,
+           'graphProfiles':     openlinkhub_graph_profiles | bool,
+           'enableMotherboard': openlinkhub_enable_motherboard | bool,
+           'memory':            openlinkhub_memory_enabled | bool,
+           'memoryType':        openlinkhub_memory_type | int,
+         })
+         | combine({'memorySmBus': openlinkhub_memory_smbus}
+                   if openlinkhub_memory_smbus | length > 0 else {}) }}
+
+# backup: true keeps the September config.json beside it on the first run, which
+# is the only copy of whatever was set then.
+- name: Write config.json
+  ansible.builtin.copy:
+    content: "{{ olh_config | to_nice_json }}\n"
+    dest: "{{ openlinkhub_config_path }}"
+    owner: "{{ openlinkhub_service_user }}"
+    group: "{{ openlinkhub_service_group }}"
+    mode: "0644"
+    backup: true
+  notify: restart-openlinkhub
+
+# i2c-dev exposes the SMBus the DDR4 modules answer on. Only touched when memory
+# control is on, so the default run loads no kernel modules. ansible.builtin
+# rather than community.general.modprobe: this tree pulls in ansible.posix only,
+# and one optional task is not worth a second collection.
+# Templated, not copy+content: ansible_managed is injected by the template
+# action plugin only, and is undefined in a task argument.
+- name: Persist i2c-dev across boots
+  ansible.builtin.template:
+    src: i2c-dev.conf.j2
+    dest: /etc/modules-load.d/i2c-dev.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: openlinkhub_memory_enabled | bool
+
+- name: Check whether i2c-dev is loaded
+  ansible.builtin.stat:
+    path: /sys/module/i2c_dev
+  register: olh_i2c_mod
+  changed_when: false
+  when: openlinkhub_memory_enabled | bool
+
+- name: Load i2c-dev now
+  ansible.builtin.command: modprobe i2c-dev
+  changed_when: true
+  when:
+    - openlinkhub_memory_enabled | bool
+    - not (olh_i2c_mod.stat.exists | default(false))

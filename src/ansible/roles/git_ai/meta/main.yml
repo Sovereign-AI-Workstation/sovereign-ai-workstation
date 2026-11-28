@@ -1,0 +1,8 @@
+---
+galaxy_info:
+  author: valdemar
+  description: git ai, commit messages from a local Ollama model
+  license: proprietary
+  min_ansible_version: "2.15"
+  platforms: [{name: Ubuntu, versions: [all]}]
+dependencies: []

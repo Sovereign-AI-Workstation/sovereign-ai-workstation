@@ -1,0 +1,23 @@
+---
+- name: Assert the pins are set
+  ansible.builtin.assert:
+    that:
+      - ir_emitter_tag | length > 0
+      - ir_emitter_asset | length > 0
+      - ir_emitter_sha256 | length == 64
+      - ir_emitter_version_string | length > 0
+    fail_msg: >-
+      ir_emitter_tag, ir_emitter_asset, ir_emitter_sha256 and
+      ir_emitter_version_string must be set in inventory/host_vars/quantum.yml.
+  when: ir_emitter_state == 'present'
+  tags: [ir, preflight]
+
+- name: Install
+  ansible.builtin.import_tasks: install.yml
+  when: ir_emitter_state == 'present'
+  tags: [ir, install]
+
+- name: Remove
+  ansible.builtin.import_tasks: absent.yml
+  when: ir_emitter_state == 'absent'
+  tags: [ir, absent]

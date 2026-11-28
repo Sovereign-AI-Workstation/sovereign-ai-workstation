@@ -1,0 +1,20 @@
+---
+- name: Assert the role inputs are valid
+  ansible.builtin.assert:
+    that:
+      - webusb_state in ['present', 'absent']
+      - webusb_vendors is sequence
+      - webusb_vendors | reject('match', '^[0-9a-f]{4}$') | list | length == 0
+    fail_msg: >-
+      webusb_state must be present|absent, and webusb_vendors a list of
+      4-digit lowercase hex vendor IDs as printed by lsusb (e.g. "3434").
+
+# `udevadm verify` (systemd >= 254) is used as the template's validate step.
+# Checked here so a missing subcommand stops the run before anything is written.
+- name: Check that udevadm can verify rule files
+  ansible.builtin.command: udevadm verify --help
+  register: webusb_udevadm_verify
+  changed_when: false
+  failed_when: webusb_udevadm_verify.rc != 0
+  check_mode: false
+  when: webusb_state == 'present'

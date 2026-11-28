@@ -1,0 +1,14 @@
+---
+# Local inference: the Ollama daemon, its unit, its AppArmor profile and the
+# derived models. Safe to run as part of site.yml; it restarts Ollama, which is
+# not a boundary service.
+#
+#   sudo -v && ansible-playbook --check --diff playbooks/inference.yml
+- name: Local inference engine
+  hosts: quantum
+  roles:
+    - role: ollama
+      tags: [ollama, inference]
+    # CPU-only second instance for embeddings and autocomplete (2026-10-16).
+    - role: ollama_cpu
+      tags: [ollama-cpu, inference]

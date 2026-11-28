@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Write AMD GPU metrics for node_exporter (textfile collector)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/quantum-gpu-metrics
+# Reads /sys, writes one directory; nothing else.
+DynamicUser=no
+ProtectSystem=strict
+ReadWritePaths={{ monitoring_host_textfile_dir }}
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=

@@ -1,0 +1,22 @@
+# {{ ansible_managed }}
+# Triggered by openclaw-outbox.path. Runs as {{ openclaw_user }} (the owner of the
+# reports), adds g+r and nothing else, and never follows links.
+[Unit]
+Description=OpenClaw outbox: group-read for reports
+
+[Service]
+Type=oneshot
+User={{ openclaw_user }}
+Group={{ openclaw_group }}
+ExecStart=/usr/bin/find {{ openclaw_outbox }} -maxdepth 1 -type f -user {{ openclaw_user }} ! -perm -g=r -exec chmod g+r {} +
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths={{ openclaw_outbox }}
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

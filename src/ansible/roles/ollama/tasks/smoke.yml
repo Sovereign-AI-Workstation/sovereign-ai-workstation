@@ -1,0 +1,104 @@
+---
+# Enforce-mode proof. Runs after verify.yml, i.e. after handlers have
+# reloaded the profile and restarted the daemon. Exercises the paths the
+# 2026-10-04 log could not fully show: llama-server exec, blob reads, KFD and
+# render-node mappings, and the API. Fail closed: on failure the profile stays
+# enforced and the play stops with the denials that caused it.
+- name: Smoke test Ollama under its AppArmor profile
+  when: not ansible_check_mode
+  block:
+    - name: Record the start of the smoke test
+      ansible.builtin.command:
+        argv: [date, +%s]
+      register: ollama_smoke_t0
+      changed_when: false
+
+    - name: Generate with {{ ollama_smoke_model }}
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama }}/api/generate"
+        method: POST
+        body_format: json
+        body:
+          model: "{{ ollama_smoke_model }}"
+          prompt: "Reply with the single word OK."
+          stream: false
+          think: false
+          options: {num_predict: 8}
+        timeout: "{{ ollama_smoke_timeout }}"
+      register: ollama_smoke_gen
+
+    - name: Check which co-resident models are present
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama }}/api/show"
+        method: POST
+        body_format: json
+        body: {model: "{{ item }}"}
+        status_code: [200, 404]
+      loop: "{{ ollama_coresident_models }}"
+      register: ollama_smoke_present
+
+    - name: Load each present co-resident model beside the chat model
+      # Embedding models refuse /api/generate, so /api/embed first; a
+      # completion model refuses /api/embed, so generate is the fallback.
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          curl -fsS -m {{ ollama_smoke_timeout }} http://127.0.0.1:{{ ports.ollama }}/api/embed
+          -d '{"model":"{{ item.item }}","input":"ok"}' >/dev/null
+          || curl -fsS -m {{ ollama_smoke_timeout }} http://127.0.0.1:{{ ports.ollama }}/api/generate
+          -d '{"model":"{{ item.item }}","prompt":"ok","stream":false,"options":{"num_predict":1}}' >/dev/null
+        executable: /bin/bash
+      loop: "{{ ollama_smoke_present.results | selectattr('status', 'equalto', 200) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      changed_when: false
+
+    - name: Read what is resident
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama }}/api/ps"
+      register: ollama_smoke_ps
+
+    - name: Assert the model answered and is fully on the GPU
+      ansible.builtin.assert:
+        that:
+          - ollama_smoke_gen.json.done | default(false)
+          # A thinking model may spend all 8 tokens thinking; either field proves inference ran.
+          - ((ollama_smoke_gen.json.response | default('')) ~ (ollama_smoke_gen.json.thinking | default(''))) | length > 0
+          - _m | length == 1
+          - (_m | first).size_vram == (_m | first).size
+          # Every resident model fully on the GPU, the chat model included:
+          # loading the co-resident ones must not have pushed anything to CPU.
+          - ollama_smoke_ps.json.models | rejectattr('size_vram', 'equalto', none) | list | length == ollama_smoke_ps.json.models | length
+          - ollama_smoke_ps.json.models | selectattr('name', 'equalto', ollama_smoke_model) | list | length == 1
+          - ollama_smoke_ps.json.models | map(attribute='size') | list == ollama_smoke_ps.json.models | map(attribute='size_vram') | list
+        fail_msg: >-
+          {{ ollama_smoke_model }}: response='{{ ollama_smoke_gen.json.response | default('') }}',
+          resident={{ _m }}. Expected a response and size_vram == size.
+        quiet: true
+      vars:
+        _m: >-
+          {{ ollama_smoke_ps.json.models
+             | selectattr('name', 'equalto', ollama_smoke_model) | list }}
+
+  rescue:
+    - name: Collect AppArmor denials since the smoke test began
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; sleep 2;
+          { if systemctl -q is-active auditd; then ausearch -m AVC -ts recent --raw 2>/dev/null;
+          else journalctl -k -o cat --since @{{ ollama_smoke_t0.stdout | default(0) }}; fi; }
+          | grep 'apparmor="DENIED"' | grep 'profile="{{ ollama_apparmor_profile }}'
+          | sed -E 's#/proc/[0-9]+/#/proc/PID/#' | sort | uniq -c | sort -rn | head -40
+      register: ollama_smoke_denied
+      changed_when: false
+      failed_when: false
+
+    - name: Fail closed with the evidence
+      ansible.builtin.fail:
+        msg: |
+          Ollama failed its smoke test under the {{ ollama_apparmor_profile }} profile
+          ({{ 'complain' if ollama_apparmor_complain | bool else 'ENFORCE' }}).
+          The profile stays as deployed. Add the rule a denial below points to,
+          then re-run. Denials since the test began:
+          {{ ollama_smoke_denied.stdout | default('(none captured — check journalctl -u ollama)') }}

@@ -1,0 +1,105 @@
+---
+# Rollback. Order matters: PAM first, so no stack references a module that is
+# about to disappear (a `sufficient` line to a missing module only logs, but
+# there is no reason to leave the window open).
+
+- name: Find PAM services this role created
+  ansible.builtin.find:
+    paths: /etc/pam.d
+    contains: ".*{{ biopass_pam_created_marker }}.*"
+    file_type: file
+    excludes: ['*~']
+  register: biopass_pam_created
+
+# Deleting restores the fallback to /etc/pam.d/other, i.e. the state before.
+- name: Delete PAM services this role created
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ biopass_pam_created.files | map(attribute='path') | list }}"
+
+- name: Find PAM services that reference Biopass
+  ansible.builtin.find:
+    paths: /etc/pam.d
+    contains: '.*(libbiopass_pam|linux-enable-ir-emitter).*'
+    file_type: file
+    excludes: ['*~']
+  register: biopass_pam_found
+
+- name: Remove Biopass and its IR hook from every PAM service
+  ansible.builtin.lineinfile:
+    path: "{{ item.0 }}"
+    regexp: "{{ item.1 }}"
+    state: absent
+    backup: true
+  loop: >-
+    {{ biopass_pam_found.files | map(attribute='path')
+       | reject('equalto', '/etc/pam.d/common-auth') | list
+       | product(['libbiopass_pam', 'linux-enable-ir-emitter']) | list }}
+
+- name: Remove a pam-auth-update activation of Biopass
+  ansible.builtin.command: pam-auth-update --package --remove biopass
+  when: biopass_in_common_auth | bool
+  changed_when: true
+
+- name: Remove the polkit drop-in
+  ansible.builtin.file:
+    path: "{{ biopass_polkit_dropin }}"
+    state: absent
+  notify: [biopass-daemon-reload, biopass-restart-polkit]
+
+- name: Purge the package
+  ansible.builtin.apt:
+    name: biopass
+    state: absent
+    purge: true
+
+- name: Read the diversions
+  ansible.builtin.command: dpkg-divert --list {{ item.path }}
+  loop: "{{ biopass_diversions }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: biopass_divert_list
+  changed_when: false
+  check_mode: false
+
+- name: Remove the diversions
+  ansible.builtin.command: >-
+    dpkg-divert --local --rename --divert {{ item.item.divert }} --remove {{ item.item.path }}
+  loop: "{{ biopass_divert_list.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+  when: item.item.divert in item.stdout
+  changed_when: true
+
+- name: Remove the IR emitter tool
+  ansible.builtin.file:
+    path: "{{ biopass_ir_emitter_bin }}"
+    state: absent
+
+- name: Remove the package cache
+  ansible.builtin.file:
+    path: "{{ biopass_cache_dir }}"
+    state: absent
+
+# Enrolled face data is biometric data. Kept by default so a rollback is not
+# also a re-enrolment; removed only on request.
+# ~/.config/linux-enable-ir-emitter.toml is NOT removed: it describes the
+# camera, not the user, and Howdy needs the same emitter control on the BRIO.
+- name: Remove enrolment data, config and models
+  when: biopass_purge_user_data | bool
+  block:
+    - name: Resolve the enrolling user's home
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ biopass_user }}"
+      become: false
+
+    - name: Delete the per-user Biopass directories
+      ansible.builtin.file:
+        path: "{{ ansible_facts.getent_passwd[biopass_user][4] }}/{{ item }}"
+        state: absent
+      loop:
+        - "{{ biopass_user_data_rel }}"
+        - "{{ biopass_user_config_rel }}"
+      become: false

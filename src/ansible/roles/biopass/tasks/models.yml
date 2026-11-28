@@ -1,0 +1,50 @@
+---
+# The postinst runs download_models.sh for $SUDO_USER: a curl per model with no
+# checksum, failures ignored. Placing the pinned models first makes it skip
+# every file ("Model already present"), so what lands is what was pinned.
+#
+# Integrity at install time only. The files stay writable by the user, and so
+# does the database that says which file to load — see the defaults header.
+
+- name: Resolve the enrolling user's home
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ biopass_user }}"
+  become: false
+
+- name: Fix the per-user paths
+  ansible.builtin.set_fact:
+    biopass_user_home: "{{ ansible_facts.getent_passwd[biopass_user][4] }}"
+    biopass_models_dir: >-
+      {{ ansible_facts.getent_passwd[biopass_user][4] }}/{{ biopass_user_data_rel }}/models
+
+- name: Create the Biopass data directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ biopass_user_home }}/{{ biopass_user_data_rel }}"
+    - "{{ biopass_models_dir }}"
+    - "{{ biopass_user_home }}/{{ biopass_user_config_rel }}"
+  become: false
+
+- name: Check whether the models directory exists yet
+  ansible.builtin.stat:
+    path: "{{ biopass_models_dir }}"
+  register: biopass_models_dir_stat
+  become: false
+
+# Under --check on a fresh host the directory above was only simulated, and
+# get_url refuses a destination directory that does not exist.
+- name: Fetch the pinned models
+  when: biopass_models_dir_stat.stat.exists
+  ansible.builtin.get_url:
+    url: "{{ biopass_release_base }}/{{ item.key }}"
+    dest: "{{ biopass_models_dir }}/{{ item.key }}"
+    checksum: "sha256:{{ item.value }}"
+    mode: "0600"
+  loop: "{{ biopass_model_sha256 | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  become: false

@@ -1,0 +1,194 @@
+---
+# ------------------------- one controller, not two -------------------------
+- name: Install the udev rule that keeps the Intel controller off the bus
+  ansible.builtin.copy:
+    src: "{{ bt_hid_src }}/81-disable-intel-bt.rules"
+    dest: /etc/udev/rules.d/81-disable-intel-bt.rules
+    owner: root
+    group: root
+    mode: "0644"
+  notify: udev-reload
+  when: bt_hid_disable_intel | bool
+  tags: [udev, controller]
+
+- name: Remove that rule when the Intel controller is the one in use
+  ansible.builtin.file:
+    path: /etc/udev/rules.d/81-disable-intel-bt.rules
+    state: absent
+  notify: udev-reload
+  when: not (bt_hid_disable_intel | bool)
+  tags: [udev, controller]
+
+# The rule deauthorized it at boot; removing the rule does not undo that until
+# the next boot. A plain write, not copy: copy writes a temp file beside the
+# target and renames it, which sysfs refuses (EXDEV/EACCES, 2026-10-20).
+- name: Put the Intel controller back on the bus
+  ansible.builtin.shell: |
+    f="{{ item }}/authorized"
+    [ "$(cat "$f")" = 1 ] && exit 0
+    {% if not ansible_check_mode %}echo 1 > "$f" && {% endif %}echo changed
+  args:
+    executable: /bin/bash
+  # Runs in --check too (the write is templated out), so a dry run reports the
+  # pending change and bin/converge does not stamp the step as converged.
+  check_mode: false
+  register: bt_reauth
+  changed_when: "'changed' in bt_reauth.stdout"
+  loop: "{{ bt_intel.stdout_lines }}"
+  when: not (bt_hid_disable_intel | bool)
+  tags: [controller]
+
+- name: Refuse to deauthorize the Intel controller while the keyboard is bonded to it
+  ansible.builtin.assert:
+    that: >-
+      bt_bonds.files
+      | map(attribute='path')
+      | select('search', '/var/lib/bluetooth/')
+      | list | length == 0
+      or bt_intel.stdout_lines | length == 0
+    fail_msg: >-
+      A bond exists and an Intel controller is still on the bus. Confirm the bond is on
+      the BT500 before deauthorizing, or you will lose the keyboard:
+      sudo ls -la /var/lib/bluetooth/
+    success_msg: "Safe to deauthorize."
+  when: bt_hid_disable_intel | bool and bt_hid_deauthorize_intel_now | bool
+  tags: [controller]
+
+- name: Take the Intel controller off the bus now
+  # Plain write for the same reason as the re-authorize task above.
+  ansible.builtin.shell: |
+    f="{{ item }}/authorized"
+    [ "$(cat "$f")" = 0 ] && exit 0
+    {% if not ansible_check_mode %}echo 0 > "$f" && {% endif %}echo changed
+  args:
+    executable: /bin/bash
+  # Runs in --check too (the write is templated out), so a dry run reports the
+  # pending change and bin/converge does not stamp the step as converged.
+  check_mode: false
+  register: bt_deauth
+  changed_when: "'changed' in bt_deauth.stdout"
+  loop: "{{ bt_intel.stdout_lines }}"
+  when:
+    - bt_hid_disable_intel | bool
+    - bt_hid_deauthorize_intel_now | bool
+    - bt_intel.stdout_lines | length > 0
+  tags: [controller]
+
+# ------------------------------ btusb, once -------------------------------
+- name: Install the single btusb module configuration
+  ansible.builtin.copy:
+    src: "{{ bt_hid_src }}/btusb-no-autosuspend.conf"
+    dest: "{{ bt_hid_modprobe_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: bt_modprobe
+  tags: [modprobe]
+
+- name: Remove the duplicate btusb configurations
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ bt_hid_modprobe_legacy }}"
+  register: bt_modprobe_cleanup
+  tags: [modprobe]
+
+- name: Regenerate the initramfs
+  # dracut since 18 Oct (reinstall runbook 8.4, 0.11); update-initramfs is gone
+  ansible.builtin.command: dracut -f --regenerate-all
+  when:
+    - bt_hid_update_initramfs | bool
+    - bt_modprobe.changed or (bt_modprobe_cleanup.results | selectattr('changed') | list | length > 0)
+  changed_when: true
+  tags: [modprobe, initramfs]
+
+# ---------------------------- BlueZ settings ------------------------------
+- name: Set FastConnectable
+  ansible.builtin.lineinfile:
+    path: "{{ bt_hid_main_conf }}"
+    regexp: '^[#\s]*FastConnectable\s*='
+    line: "FastConnectable = {{ 'true' if bt_hid_fast_connectable | bool else 'false' }}"
+    insertafter: '^\[General\]'
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart-bluetooth
+  tags: [bluez]
+
+- name: Set JustWorksRepairing
+  ansible.builtin.lineinfile:
+    path: "{{ bt_hid_main_conf }}"
+    regexp: '^[#\s]*JustWorksRepairing\s*='
+    line: "JustWorksRepairing = {{ bt_hid_just_works_repairing }}"
+    insertafter: '^\[General\]'
+    owner: root
+    group: root
+    mode: "0644"
+  notify: restart-bluetooth
+  tags: [bluez]
+
+- name: Read input.conf
+  ansible.builtin.slurp:
+    src: "{{ bt_hid_input_conf }}"
+  register: bt_input
+  failed_when: false
+  check_mode: false
+  tags: [bluez]
+
+- name: Assert ClassicBondedOnly has not been turned off
+  ansible.builtin.assert:
+    that: >-
+      (bt_input.content | default('') | b64decode)
+      is not search('(?im)^\s*ClassicBondedOnly\s*=\s*false')
+    fail_msg: >-
+      ClassicBondedOnly = false in {{ bt_hid_input_conf }}. That reopens the
+      CVE-2023-45866 unauthenticated HID injection class, on an adapter that is
+      discoverable and pairable. This playbook will not proceed past it.
+    success_msg: "ClassicBondedOnly is true (default or explicit)."
+  tags: [bluez]
+
+# --------------------------- resume recovery ------------------------------
+- name: Install the resume helper
+  ansible.builtin.copy:
+    src: "{{ bt_hid_src }}/bluetooth-resume.sh"
+    dest: "{{ bt_hid_resume_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  tags: [resume]
+
+- name: Write the resume settings
+  ansible.builtin.copy:
+    dest: "{{ bt_hid_resume_defaults }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by src/sovereign-workstation-setup/bluetooth-hid.yml
+      # Reload btusb on resume so a controller without onboard firmware
+      # (Realtek RTL8761B) gets its firmware downloaded again.
+      BLUETOOTH_RESUME_RELOAD_MODULE={{ 1 if bt_hid_resume_reload_module | bool else 0 }}
+      BLUETOOTH_RESUME_SETTLE={{ bt_hid_resume_settle }}
+  tags: [resume]
+
+- name: Install the resume unit
+  ansible.builtin.copy:
+    src: "{{ bt_hid_src }}/bluetooth-resume.service"
+    dest: "{{ bt_hid_resume_unit }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: systemd-reload
+  tags: [resume]
+
+- name: Flush handlers so the unit is known before it is enabled
+  ansible.builtin.meta: flush_handlers
+  tags: [resume]
+
+- name: Enable the resume unit
+  ansible.builtin.systemd_service:
+    name: bluetooth-resume.service
+    enabled: true
+  # Dry run: the unit file was not written, so systemd does not know it yet.
+  when: not ansible_check_mode
+  tags: [resume]

@@ -1,0 +1,129 @@
+---
+# Evidence that the envelope in ADR-0001 holds on this host. Read-only apart from
+# one agent turn (a session named verify:<epoch>, no tools needed).
+# Skipped in check mode: on a first run nothing exists to verify yet.
+- name: Wait for the gateway to report ready
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ openclaw_port }}/readyz"
+    status_code: 200
+  register: openclaw_ready
+  retries: 30
+  delay: 6
+  until: openclaw_ready.status == 200
+  when: not ansible_check_mode
+
+- name: Read the unit's runtime properties
+  ansible.builtin.command:
+    argv: [systemctl, show, "{{ openclaw_service }}", -p, MainPID, -p, IPAddressDeny, -p, IPAddressAllow, -p, User]
+  register: openclaw_show
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Assert the egress fence and the account are live (A2, A3)
+  ansible.builtin.assert:
+    that:
+      - _p.User == openclaw_user
+      - _p.IPAddressDeny | length > 0
+      - _p.IPAddressAllow | length > 0
+      - _p.MainPID | int > 0
+    fail_msg: "{{ openclaw_show.stdout }}"
+    quiet: true
+  vars:
+    _p: "{{ dict(openclaw_show.stdout_lines | map('split', '=', 1)) }}"
+  when: not ansible_check_mode
+
+- name: Read the gateway's AppArmor label
+  ansible.builtin.slurp:
+    src: "/proc/{{ dict(openclaw_show.stdout_lines | map('split', '=', 1)).MainPID }}/attr/current"
+  register: openclaw_aa_label
+  when: not ansible_check_mode
+
+# With NoNewPrivileges=yes systemd cannot switch profiles, so it stacks the
+# named profile on the unconfined label: "openclaw//&unconfined (complain)"
+# (observed 2026-10-15). A stack is confined by the intersection of its
+# members, so the openclaw rules apply in full. Accept both forms; anything
+# else (plain "unconfined", another profile) fails.
+- name: Assert the gateway runs under the openclaw profile (A12)
+  ansible.builtin.assert:
+    that: (openclaw_aa_label.content | b64decode) is match('^' ~ openclaw_apparmor_profile ~ '(//&unconfined)? \((complain|enforce)\)')
+    fail_msg: "Gateway label is '{{ openclaw_aa_label.content | b64decode | trim }}', expected '{{ openclaw_apparmor_profile }}'."
+    quiet: true
+  when: not ansible_check_mode
+
+# The kernel mechanism the unit relies on, exercised with the unit's own
+# settings: a non-loopback connect must fail with EPERM, and name resolution
+# must fail (127.0.0.53 is outside the allow list).
+- name: Probe egress under the unit's IP policy
+  ansible.builtin.command:
+    argv:
+      - systemd-run
+      - --quiet
+      - --wait
+      - --pipe
+      - --collect
+      - "--uid={{ openclaw_user }}"
+      - -p
+      - IPAddressDeny=any
+      - -p
+      - "IPAddressAllow={{ openclaw_ip_allow | join(' ') }}"
+      - --
+      - "{{ openclaw_node_bin }}"
+      - -e
+      - >-
+        const net=require('net'),dns=require('dns');
+        const s=net.connect({host:'1.1.1.1',port:443,timeout:5000});
+        s.on('connect',()=>{console.log('TCP=CONNECTED');s.destroy();dns.lookup('clawhub.ai',e=>{console.log('DNS='+(e?e.code:'RESOLVED'))})});
+        s.on('error',e=>{console.log('TCP='+e.code);dns.lookup('clawhub.ai',e2=>{console.log('DNS='+(e2?e2.code:'RESOLVED'))})});
+        s.on('timeout',()=>{console.log('TCP=TIMEOUT');s.destroy();dns.lookup('clawhub.ai',e2=>{console.log('DNS='+(e2?e2.code:'RESOLVED'))})});
+  register: openclaw_egress_probe
+  changed_when: false
+  # Once roles/tetragon is applied, Tetragon may log (not kill) this probe; a
+  # non-zero exit with no CONNECTED/RESOLVED line still means the fence held.
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Assert egress is closed (A3)
+  ansible.builtin.assert:
+    that:
+      - "'TCP=CONNECTED' not in openclaw_egress_probe.stdout"
+      - "'DNS=RESOLVED' not in openclaw_egress_probe.stdout"
+    fail_msg: "Egress is open under IPAddressDeny on this host: {{ openclaw_egress_probe.stdout }}"
+    success_msg: "{{ openclaw_egress_probe.stdout_lines | join(', ') }}"
+  when: not ansible_check_mode
+
+- name: One agent turn against the local model
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "600"
+      - /usr/local/sbin/openclaw-ctl
+      - agent
+      - --agent
+      - main
+      - --session-key
+      - "verify:{{ lookup('ansible.builtin.pipe', 'date +%s') }}"
+      - -m
+      - "Reply with exactly the word PONG and nothing else."
+      - --json
+  register: openclaw_turn
+  changed_when: false
+  failed_when: openclaw_turn.rc != 0 or 'PONG' not in openclaw_turn.stdout
+  when: not ansible_check_mode
+
+- name: OpenClaw's own security audit
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/openclaw-ctl, security, audit, --json]
+  register: openclaw_audit
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Assert the audit has no critical finding
+  ansible.builtin.assert:
+    that: _audit.summary.critical | int == 0
+    fail_msg: "{{ _audit.findings | selectattr('severity', 'equalto', 'critical') | map(attribute='checkId') | list }}"
+    success_msg: >-
+      audit: {{ _audit.summary }}; warnings:
+      {{ _audit.findings | selectattr('severity', 'equalto', 'warn') | map(attribute='checkId') | list }}
+  vars:
+    _audit: "{{ openclaw_audit.stdout[openclaw_audit.stdout.find('{') :] | from_json }}"
+  when: not ansible_check_mode

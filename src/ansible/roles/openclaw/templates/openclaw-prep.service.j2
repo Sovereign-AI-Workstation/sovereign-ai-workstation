@@ -1,0 +1,47 @@
+# {{ ansible_managed }}
+# Night-shift preparation for OpenClaw (ADR-0001 A7, A11). Started by
+# openclaw-prep.timer before the 02:15 job; safe to start by hand:
+#   sudo systemctl start openclaw-prep.service
+# Status: UNTESTED on quantum (both scripts tested in Claude's sandbox 2026-10-15).
+# Decision record: Architecture/ADR-0001 - OpenClaw Operating Envelope.
+[Unit]
+Description=OpenClaw night-shift preparation (vault ACL, drift pack)
+RequiresMountsFor={{ openclaw_vault_source }} {{ openclaw_home }}
+# The ACL step is its own unit since 2026-10-22 (OCP-1): as ExecStartPre=+ here it
+# failed with "Read-only file system" on every new file, so this unit's sandbox
+# reached it after all. A failed ACL run still stops the drift pack (Requires=).
+Requires=openclaw-vault-acl.service
+After=openclaw-vault-acl.service
+
+[Service]
+Type=oneshot
+User={{ openclaw_user }}
+Group={{ openclaw_group }}
+UMask=0027
+ExecStart=/usr/local/sbin/openclaw-drift-pack --vault "{{ vault_path }}" --out {{ openclaw_drift_pack }} --display-prefix "{{ openclaw_vault_display }}"
+
+# The pack step: read the vault, write the inbox, nothing else.
+PrivateNetwork=yes
+ProtectSystem=strict
+# tmpfs + bind, not yes: since 18 Oct the vault is under /home, and
+# ProtectHome=yes hides it from the drift pack. Only the bind root is visible
+# (read-only), at its own path; the rest of /home stays hidden (systemd.exec:
+# ProtectHome=tmpfs with BindReadOnlyPaths=).
+ProtectHome=tmpfs
+BindReadOnlyPaths={{ openclaw_vault_source }}
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths={{ openclaw_inbox }}
+InaccessiblePaths={{ openclaw_inaccessible_paths | join(' ') }}
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=512M
+TimeoutStartSec=300

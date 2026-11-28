@@ -1,0 +1,40 @@
+# {{ ansible_managed }}
+# Outbound TCP from Ollama.
+#   - the daemon: observed (registry pulls are expected)
+#   - llama-server: started with --offline, loopback only.
+#     {{ 'ENFORCED: a non-loopback connect is killed in the kernel (Sigkill).' if tetragon_enforce_runner_loopback | bool else 'Observed only (tetragon_enforce_runner_loopback: false).' }}
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: sovereign-ollama-network
+spec:
+  kprobes:
+  - call: tcp_connect
+    syscall: false
+    args:
+    - index: 0
+      type: sock
+    selectors:
+    - matchBinaries:
+      - operator: In
+        values:
+        - {{ tetragon_ollama_runner }}
+      matchArgs:
+      - index: 0
+        operator: NotDAddr
+        values:
+{% for a in tetragon_loopback %}
+        - "{{ a }}"
+{% endfor %}
+      matchActions:
+      - action: Post
+{% if tetragon_enforce_runner_loopback | bool %}
+      - action: Sigkill
+{% endif %}
+    - matchBinaries:
+      - operator: In
+        values:
+        - {{ tetragon_ollama_daemon }}
+      matchActions:
+      - action: Post
+        rateLimit: 1m

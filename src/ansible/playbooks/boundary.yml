@@ -1,0 +1,13 @@
+---
+# The boundary stack (gateway, llm-hasher, Presidio, Databunker, Structurizr,
+# Kroki, Niolesk) as rootless Quadlets under sovereign-boundary.target
+# (2026-10-05, replacing podman-compose and roles/containers). GUARDED: an
+# apply (re)starts boundary services, and the gateway and llm-hasher are always
+# rebuilt together. Not imported by site.yml.
+#
+#   ansible-playbook --check --diff playbooks/boundary.yml
+#   ansible-playbook playbooks/boundary.yml
+- name: Boundary stack
+  hosts: quantum
+  roles:
+    - {role: boundary, tags: [boundary]}

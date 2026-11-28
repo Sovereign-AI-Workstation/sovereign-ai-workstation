@@ -1,0 +1,38 @@
+---
+- name: Install Tetragon v{{ tetragon_version }}
+  when: tetragon_installed.rc != 0 or tetragon_version not in tetragon_installed.stdout
+  block:
+    - name: Make the download directory
+      ansible.builtin.file:
+        path: /var/cache/tetragon
+        state: directory
+        mode: "0700"
+
+    - name: Fetch the release, verified against the pinned checksum
+      ansible.builtin.get_url:
+        url: "{{ tetragon_url }}"
+        dest: "/var/cache/tetragon/tetragon-v{{ tetragon_version }}-amd64.tar.gz"
+        checksum: "sha256:{{ tetragon_sha256 }}"
+        mode: "0600"
+      # Dry run: the download directory was not created, and a dry run must not
+      # download anything.
+      when: not ansible_check_mode
+
+    - name: Unpack
+      when: not ansible_check_mode
+      ansible.builtin.unarchive:
+        src: "/var/cache/tetragon/tetragon-v{{ tetragon_version }}-amd64.tar.gz"
+        dest: /var/cache/tetragon
+        remote_src: true
+
+    - name: Run the upstream installer
+      # Installs /usr/local/bin/{tetragon,tetra}, /usr/local/lib/tetragon and
+      # the systemd unit. Configuration is ours, in /etc/tetragon.
+      ansible.builtin.command:
+        argv: [./install.sh]
+        chdir: "/var/cache/tetragon/tetragon-v{{ tetragon_version }}-amd64"
+      changed_when: true
+      notify: Restart Tetragon
+      # Dry run: nothing was downloaded or unpacked, so the directory is absent
+      # (command's own check-mode skip comes after its chdir).
+      when: not ansible_check_mode

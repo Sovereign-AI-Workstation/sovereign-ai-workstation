@@ -1,0 +1,101 @@
+---
+# Howdy goes in exactly the services listed in howdy_pam_services, directly
+# ahead of the common-auth include (where the password is checked), with the
+# IR emitter hook directly ahead of Howdy.
+
+- name: Create missing services as the `other` fallback plus Howdy
+  ansible.builtin.copy:
+    dest: "/etc/pam.d/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+    force: false
+    content: |
+      #%PAM-1.0
+      # {{ howdy_pam_created_marker }} — /etc/pam.d/other plus Howdy.
+      # Deleting this file restores the fallback to /etc/pam.d/other.
+      {% if howdy_ir_hook | bool %}
+      {{ howdy_ir_pam_line }}
+      {% endif %}
+      {{ howdy_pam_line }}
+      {% for line in howdy_pam_other_expected %}
+      {{ line }}
+      {% endfor %}
+  loop: "{{ howdy_pam_missing }}"
+
+- name: Settle which services are on disk to edit
+  ansible.builtin.set_fact:
+    howdy_pam_editable: >-
+      {{ howdy_pam_services | difference(howdy_pam_missing if ansible_check_mode else []) }}
+
+- name: Read each requested PAM service
+  ansible.builtin.slurp:
+    src: "/etc/pam.d/{{ item }}"
+  loop: "{{ howdy_pam_editable }}"
+  register: howdy_pam_files
+
+- name: Assert each requested service includes common-auth
+  ansible.builtin.assert:
+    that: >-
+      (item.content | b64decode)
+      is search('(?m)^\s*(@include\s+common-auth|auth\s+(include|substack)\s+common-auth)(\s|$)')
+    fail_msg: >-
+      /etc/pam.d/{{ item.item }} has no common-auth include, so there is no
+      defined place for Howdy ahead of the password check.
+    quiet: true
+  loop: "{{ howdy_pam_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Add Howdy ahead of the password check
+  ansible.builtin.lineinfile:
+    path: "/etc/pam.d/{{ item }}"
+    regexp: 'pam_howdy\.so'
+    line: "{{ howdy_pam_line }}"
+    insertbefore: '^\s*(@include\s+common-auth|auth\s+(include|substack)\s+common-auth)(\s|$)'
+    firstmatch: true
+    backup: true
+  loop: "{{ howdy_pam_editable }}"
+
+- name: Add the IR emitter hook ahead of Howdy
+  ansible.builtin.lineinfile:
+    path: "/etc/pam.d/{{ item }}"
+    regexp: 'linux-enable-ir-emitter'
+    line: "{{ howdy_ir_pam_line }}"
+    insertbefore: 'pam_howdy\.so'
+    firstmatch: true
+    backup: true
+  loop: "{{ howdy_pam_editable }}"
+  when: howdy_ir_hook | bool
+
+- name: Remove the IR hook when it is switched off
+  ansible.builtin.lineinfile:
+    path: "/etc/pam.d/{{ item }}"
+    regexp: 'linux-enable-ir-emitter'
+    state: absent
+    backup: true
+  loop: "{{ howdy_pam_editable }}"
+  when: not (howdy_ir_hook | bool)
+
+# Declarative the other way too: Howdy (or its hook) anywhere outside the
+# declared scope is removed. common-auth is pam-auth-update's; preflight
+# refuses rather than editing it.
+- name: Find PAM services that reference Howdy or its hook
+  ansible.builtin.find:
+    paths: /etc/pam.d
+    contains: '.*(pam_howdy|linux-enable-ir-emitter).*'
+    file_type: file
+    excludes: ['*~']
+  register: howdy_pam_found
+
+- name: Remove Howdy and its hook from services outside the declared scope
+  ansible.builtin.lineinfile:
+    path: "{{ item.0 }}"
+    regexp: "{{ item.1 }}"
+    state: absent
+    backup: true
+  loop: >-
+    {{ howdy_pam_found.files | map(attribute='path')
+       | reject('in', howdy_pam_services | map('regex_replace', '^', '/etc/pam.d/') | list)
+       | reject('equalto', '/etc/pam.d/common-auth') | list
+       | product(['pam_howdy', 'linux-enable-ir-emitter']) | list }}

@@ -1,0 +1,14 @@
+{% set desc = 'Kroki (offline diagram rendering)' %}{% set after = ['sovereign-kroki-mermaid.service'] %}
+{% include 'quadlets/_unit.j2' %}
+[Container]
+ContainerName=sovereign-kroki
+Image=docker.io/yuzutech/kroki:latest
+Network=sovereign-sandbox.network
+PublishPort=127.0.0.1:{{ ports.kroki }}:8000
+# Container name, resolved by the network's DNS (compose used the service alias).
+Environment=KROKI_MERMAID_HOST=sovereign-kroki-mermaid
+# Blocks remote !include: the C4 model builds offline.
+Environment=KROKI_SAFE_MODE=secure
+NoNewPrivileges=true
+PodmanArgs=--memory=2g
+{% include 'quadlets/_tail.j2' %}

@@ -1,0 +1,4 @@
+# {{ ansible_managed }}
+# Reuses the volume podman-compose created; holds secrets (treat as a key).
+[Volume]
+VolumeName={{ v.name }}

@@ -1,0 +1,30 @@
+# 90-corsair-usb-power.rules — keep the Corsair cooling and PSU devices out of
+# USB autosuspend.
+#
+# Deployed from src/ansible/roles/openlinkhub/. Target:
+#   /etc/udev/rules.d/90-corsair-usb-power.rules
+#
+# Why: as of 2026-10-03 the iCUE LINK System Hub (1b1c:0c3f) and the HX1200i
+# (1b1c:1c27) sit behind TWO cascaded USB 2.0 hubs on one 480 Mbit root port:
+#
+#   Bus 003 root -> 05e3:0608 Genesys 4-port -> 1a40:0201 Terminus FE2.1 7-port
+#                     -> 1b1c:0c3f  iCUE LINK System Hub
+#                     -> 1b1c:1c27  HX1200i PSU
+#
+# HID traffic makes bandwidth irrelevant, but this is the topology in which port
+# power management drops a device across suspend, and the pump plus eight fans
+# depend on that link. OpenLinkHub's resumeDelay is a daemon-side wait, not a
+# kernel-side inhibit.
+#
+# Scope: vendor 1b1c only, so the Razer headset, the BRIO and the mice keep
+# normal power management. Deliberately NOT usbcore.autosuspend=-1, which would
+# pin every USB device on the host.
+#
+# Bus paths are not stable identifiers on this host — the SATA letters, the NVMe
+# indices and the USB tree have all changed — so this matches by idVendor.
+#
+# UNTESTED. Verify after deploying and across one suspend/resume cycle:
+#   cat /sys/bus/usb/devices/*/power/control
+#   journalctl -b -u OpenLinkHub.service
+
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1b1c", TEST=="power/control", ATTR{power/control}="on"

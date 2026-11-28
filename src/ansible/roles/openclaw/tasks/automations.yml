@@ -1,0 +1,29 @@
+---
+# A11: reconcile the declared jobs. In check mode the sync only plans, and only
+# when the gateway is already up (on a first run there is nothing to ask).
+- name: Is the gateway running
+  ansible.builtin.command:
+    argv: [systemctl, is-active, "{{ openclaw_service }}"]
+  register: openclaw_active
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Reconcile automations
+  ansible.builtin.command:
+    argv: >-
+      {{ ['/usr/local/sbin/openclaw-automations-sync', openclaw_automations_spec]
+         + (['--check'] if ansible_check_mode else []) }}
+  register: openclaw_sync
+  check_mode: false
+  changed_when: (openclaw_sync.stdout | from_json).changed
+  when: openclaw_active.stdout == 'active'
+
+- name: Report automations
+  ansible.builtin.debug:
+    msg: >-
+      {{ openclaw_sync.stdout | from_json }}.
+      Jobs are created disabled, and `automations list` hides disabled jobs: use
+      sudo openclaw-ctl automations list --all, then sudo openclaw-ctl automations run <id>; reports land in {{ openclaw_outbox }}.
+      The drift job reads {{ openclaw_drift_pack }} (rebuilt by this run and nightly at 02:00).
+  when: openclaw_sync.stdout is defined

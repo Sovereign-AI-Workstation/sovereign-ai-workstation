@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[user]
+	name = {{ hermes_git_name }}
+	email = {{ hermes_git_email }}
+[init]
+	defaultBranch = main
+[safe]
+	directory = {{ hermes_workspace }}/*
+# The token is a systemd credential of the session, never in env or on disk here.
+[credential "https://github.com"]
+	helper = "!f() { test \"$1\" = get || exit 0; t=\"$CREDENTIALS_DIRECTORY/github-token\"; test -r \"$t\" || exit 0; printf 'username=x-access-token\\npassword=%s\\n' \"$(cat \"$t\")\"; }; f"

@@ -1,0 +1,90 @@
+---
+- name: Require a known state and access mode
+  ansible.builtin.assert:
+    that:
+      - libvirt_state in ['present', 'absent']
+      - libvirt_access in ['polkit', 'group']
+    fail_msg: "libvirt_state must be present|absent and libvirt_access polkit|group (got {{ libvirt_state }}, {{ libvirt_access }})."
+    quiet: true
+
+- name: Require the play to run as admin_user
+  ansible.builtin.assert:
+    that: ansible_facts.user_id == admin_user
+    fail_msg: "Run this playbook as {{ admin_user }}, not {{ ansible_facts.user_id }}."
+    quiet: true
+
+- name: Check /dev/kvm
+  ansible.builtin.stat:
+    path: /dev/kvm
+  register: libvirt_kvm_dev
+
+- name: Require hardware virtualisation (fail closed; QEMU would fall back to TCG)
+  ansible.builtin.assert:
+    that: libvirt_kvm_dev.stat.exists and libvirt_kvm_dev.stat.ischr
+    fail_msg: >-
+      /dev/kvm is missing: SVM is off in the BIOS (Advanced > CPU Configuration >
+      SVM Mode on the 5900X board) or kvm_amd is not loaded (lsmod | grep kvm).
+    quiet: true
+  when: libvirt_state == 'present'
+
+- name: Require every pool directory to sit directly below the VM volume
+  ansible.builtin.assert:
+    that:
+      - item.path is abs
+      - item.path == (item.path | normpath)
+      - (item.path | dirname) == libvirt_vm_root
+    fail_msg: "Pool {{ item.name }}: {{ item.path }} must be a direct child of {{ libvirt_vm_root }}."
+    quiet: true
+  loop: "{{ libvirt_pools }}"
+  loop_control: {label: "{{ item.name }}"}
+
+- name: Read the mount for the VM volume
+  ansible.builtin.command:
+    argv: [findmnt, -rn, -o, "LABEL,FSTYPE", -M, "{{ libvirt_vm_root }}"]
+  register: libvirt_vm_mnt
+  changed_when: false
+  failed_when: libvirt_vm_mnt.rc not in [0, 1]
+  check_mode: false
+
+- name: Refuse to run without vm mounted at the VM root (fail closed)
+  ansible.builtin.assert:
+    that:
+      - libvirt_vm_mnt.rc == 0
+      - (libvirt_vm_mnt.stdout.split(' ') | first) == libvirt_vm_label
+    fail_msg: >-
+      {{ libvirt_vm_root }} is {{ 'not mounted' if libvirt_vm_mnt.rc != 0 else 'mounted from ' ~ libvirt_vm_mnt.stdout }},
+      expected LABEL={{ libvirt_vm_label }}. Unlock and mount it first
+      (systemctl status srv-vm.mount); the images would otherwise land on the root fs.
+    quiet: true
+  when: libvirt_state == 'present'
+
+- name: Check for a policy-rc.d this role did not write
+  ansible.builtin.stat:
+    path: /usr/sbin/policy-rc.d
+  register: libvirt_policy_rcd
+
+- name: Refuse to replace an existing policy-rc.d
+  # packages.yml uses one to hold libvirtd back during the first install.
+  ansible.builtin.assert:
+    that: not libvirt_policy_rcd.stat.exists
+    fail_msg: >-
+      /usr/sbin/policy-rc.d exists. Something else is blocking service starts
+      (or an earlier run of this role was killed mid-install). Inspect it, remove
+      it by hand, then run again.
+    quiet: true
+
+- name: Read installed packages
+  ansible.builtin.package_facts:
+    manager: apt
+
+- name: Record what is installed
+  ansible.builtin.set_fact:
+    libvirt_missing: "{{ libvirt_packages | reject('in', ansible_facts.packages) | list }}"
+    libvirt_installed: "{{ 'libvirt-daemon-system' in ansible_facts.packages }}"
+    libvirt_first_install: "{{ 'libvirt-daemon-config-network' not in ansible_facts.packages }}"
+
+- name: Report the starting point
+  ansible.builtin.debug:
+    msg: >-
+      libvirt-daemon-system {{ 'installed' if libvirt_installed | bool else 'absent' }};
+      missing from libvirt_packages: {{ libvirt_missing | join(', ') if libvirt_missing else 'none' }}.

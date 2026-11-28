@@ -1,0 +1,8 @@
+---
+galaxy_info:
+  author: valdemar
+  description: Prometheus, Loki, Grafana, blackbox and podman exporters as rootless Quadlets
+  license: proprietary
+  min_ansible_version: "2.15"
+  platforms: [{name: Ubuntu, versions: [all]}]
+dependencies: []

@@ -1,0 +1,51 @@
+---
+# --check cannot validate a create-then-reference chain: the group and user
+# tasks report changed without acting, so anything referencing them by name
+# fails. Those tasks are skipped in check mode and the debug states what a real
+# run would do. check_mode: false on the group task would make --check pass by
+# actually creating the group, which is a real state change in a dry run.
+- name: State what a real run would add
+  ansible.builtin.debug:
+    msg: >-
+      Check mode: would create group {{ quantum_group }} (gid {{ quantum_gid }}),
+      ensure the ollama account, add {{ quantum_members | join(', ') }} to it,
+      and set {{ ollama_home }} to ollama:ollama 0750.
+  when: ansible_check_mode
+
+- name: Create the shared access group with a fixed gid
+  ansible.builtin.group:
+    name: "{{ quantum_group }}"
+    gid: "{{ quantum_gid }}"
+    system: true
+    state: present
+
+- name: Ensure the Ollama service account exists
+  # append: true so this and the ollama role cannot strip each other's groups.
+  ansible.builtin.user:
+    name: ollama
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    home: "{{ ollama_home }}"
+    groups: [render, video]
+    append: true
+    state: present
+
+- name: Add the service accounts that need write access to the group
+  ansible.builtin.user:
+    name: "{{ item }}"
+    groups: "{{ quantum_group }}"
+    append: true
+  loop: "{{ quantum_members }}"
+  when: not ansible_check_mode
+
+- name: Give the Ollama service account a home outside the shared volumes
+  # Ollama derives its keypair path from HOME. With ProtectHome set in the unit
+  # it needs a real writable directory or the key is regenerated every boot.
+  ansible.builtin.file:
+    path: "{{ ollama_home }}"
+    state: directory
+    owner: ollama
+    group: ollama
+    mode: "0750"
+  when: not ansible_check_mode

@@ -1,0 +1,46 @@
+---
+- name: Wait for the WebUI to answer
+  ansible.builtin.wait_for:
+    host: "{{ openlinkhub_listen_address }}"
+    port: "{{ ports.openlinkhub }}"
+    timeout: 20
+  register: olh_up
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Read the service state back
+  ansible.builtin.systemd_service:
+    name: "{{ openlinkhub_unit_name }}"
+  register: olh_svc
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Assert the daemon is actually running
+  ansible.builtin.assert:
+    that: olh_svc.status.ActiveState | default('') == 'active'
+    fail_msg: >-
+      {{ openlinkhub_unit_name }} is
+      '{{ olh_svc.status.ActiveState | default('unknown') }}'
+      ({{ olh_svc.status.Result | default('no result') }}).
+      status=203/EXEC means the binary is missing or not executable;
+      anything else, read `journalctl -u {{ openlinkhub_unit_name }} -n 50`
+      and {{ openlinkhub_prefix }}/stdout.log.
+  when: not ansible_check_mode
+
+- name: Read the listener back
+  ansible.builtin.shell: "ss -ltnH 'sport = :{{ ports.openlinkhub }}'"
+  args:
+    executable: /bin/bash
+  register: olh_listener
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Assert the listener did not escape loopback
+  ansible.builtin.assert:
+    that: not (olh_listener.stdout is search('0\.0\.0\.0:' ~ ports.openlinkhub))
+    fail_msg: >-
+      Invariant 3 violated: something is listening on 0.0.0.0:{{ ports.openlinkhub }}.
+      This host is dual-homed (RTL8125 and AX200 on different subnets), so a
+      0.0.0.0 bind is reachable on both. Stop the service and fix listenAddress.
+  when: olh_listener.stdout | length > 0

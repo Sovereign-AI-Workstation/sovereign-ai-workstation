@@ -1,0 +1,8 @@
+.git
+.gitignore
+*.md
+Dockerfile
+.dockerignore
+vault.db*
+*.key
+*.token-secret

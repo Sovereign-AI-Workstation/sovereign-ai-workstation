@@ -1,0 +1,117 @@
+---
+# A7: home 0750, state 0700, workspace root:openclaw 1770 (the agent can create
+# files but cannot replace root-owned ones, such as AGENTS.md), outbox 2750 so
+# the operator's group can read reports, inbox 0750 for generated job input
+# (openclaw-prep.service writes it as openclaw), and an empty root-owned mount point
+# for the read-only vault bind.
+- name: Make the OpenClaw directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ openclaw_group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ openclaw_home }}", owner: "{{ openclaw_user }}", mode: "0750"}
+    - {path: "{{ openclaw_state_dir }}", owner: "{{ openclaw_user }}", mode: "0700"}
+    - {path: "{{ openclaw_workspace }}", owner: root, mode: "1770"}
+    - {path: "{{ openclaw_outbox }}", owner: "{{ openclaw_user }}", mode: "2750"}
+    - {path: "{{ openclaw_inbox }}", owner: "{{ openclaw_user }}", mode: "0750"}
+    - {path: "{{ openclaw_vault_mount }}", owner: root, mode: "0755"}
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Write the standing orders (root-owned, read-only to the agent)
+  ansible.builtin.copy:
+    content: "{{ openclaw_standing_orders }}"
+    dest: "{{ openclaw_workspace }}/AGENTS.md"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Make the config directory
+  ansible.builtin.file:
+    path: "{{ openclaw_config_dir }}"
+    state: directory
+    owner: root
+    group: "{{ openclaw_group }}"
+    mode: "0750"
+
+# validate: OpenClaw's own schema check (fails on unknown keys and bad values),
+# run by root with throwaway state; it writes nothing.
+- name: Render openclaw.json
+  ansible.builtin.template:
+    src: openclaw.json.j2
+    dest: "{{ openclaw_config_path }}"
+    owner: root
+    group: "{{ openclaw_group }}"
+    mode: "0640"
+    validate: >-
+      env -i PATH=/usr/bin:/bin HOME=/nonexistent
+      OPENCLAW_STATE_DIR=/nonexistent/openclaw-validate OPENCLAW_CONFIG_PATH=%s
+      OPENCLAW_OFFLINE=1 OPENCLAW_NO_AUTO_UPDATE=1 DO_NOT_TRACK=1 OPENCLAW_CONFIG_READONLY=1
+      {{ openclaw_node_dir }}/bin/node {{ openclaw_app_dir }}/node_modules/openclaw/openclaw.mjs config validate
+  notify: Restart the OpenClaw gateway
+
+# A9: generated once, never overwritten, never printed. Rotating it means
+# deleting the file and re-running the role; only openclaw-ctl and the
+# gateway use it, so nothing else needs re-keying. Written by root into the
+# root:openclaw 0750 config directory, then handed to the service account:
+# OpenClaw only accepts a private regular file it owns (one hard link, no
+# group/other bits).
+- name: Generate the gateway token
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail && umask 077 &&
+      openssl rand -hex 32 | tr -d '\n' > {{ openclaw_credential_file }} &&
+      chown {{ openclaw_user }}:{{ openclaw_group }} {{ openclaw_credential_file }} &&
+      chmod 0400 {{ openclaw_credential_file }}
+    executable: /bin/bash
+    creates: "{{ openclaw_credential_file }}"
+  no_log: true
+  notify: Restart the OpenClaw gateway
+
+- name: Keep the token private to the service account
+  ansible.builtin.file:
+    path: "{{ openclaw_credential_file }}"
+    owner: "{{ openclaw_user }}"
+    group: "{{ openclaw_group }}"
+    mode: "0400"
+  when: not ansible_check_mode
+
+- name: Install openclaw-ctl
+  ansible.builtin.template:
+    src: openclaw-ctl.j2
+    dest: /usr/local/sbin/openclaw-ctl
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install openclaw-automations-sync
+  ansible.builtin.copy:
+    src: openclaw-automations-sync
+    dest: /usr/local/sbin/openclaw-automations-sync
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the prep scripts (vault ACL, drift pack)
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/usr/local/sbin/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [openclaw-vault-acl, openclaw-drift-pack]
+
+- name: Write the automation spec
+  ansible.builtin.copy:
+    # enabled = the job's own flag OR its name in openclaw_automations_enabled.
+    content: >-
+      {% set out = [] %}{% for j in openclaw_automations %}{% set _ = out.append(j
+      | combine({'enabled': (j.enabled | default(false) | bool) or (j.name in openclaw_automations_enabled)}))
+      %}{% endfor %}{{ out | to_nice_json(indent=2) }}
+    dest: "{{ openclaw_automations_spec }}"
+    owner: root
+    group: root
+    mode: "0644"

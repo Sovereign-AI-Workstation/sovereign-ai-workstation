@@ -1,0 +1,14 @@
+# {{ ansible_managed }}
+# From TickLabVN/biopass docs/Polkit.md ({{ biopass_version }}). Present only
+# because polkit-1 is in biopass_pam_services with the root-escalation risk
+# accepted (Risk Register §16).
+[Service]
+# Camera access for biopass-helper
+PrivateDevices=no
+DevicePolicy=auto
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-media rw
+DeviceAllow=char-drm rw
+DeviceAllow=/dev/uinput rw
+# Config, models and logs live in the user's home
+ProtectHome=no

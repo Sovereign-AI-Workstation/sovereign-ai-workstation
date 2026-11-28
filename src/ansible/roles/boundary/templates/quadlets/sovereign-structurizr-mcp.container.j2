@@ -1,0 +1,21 @@
+{% set desc = 'Structurizr MCP server (DSL tools for the gateway, no egress)' %}{% set after = [] %}
+{% include 'quadlets/_unit.j2' %}
+[Container]
+ContainerName=sovereign-structurizr-mcp
+Image={{ boundary_structurizr_mcp_image }}
+# Tool groups only; no -server-* (they take a server URL from the model).
+Exec={{ boundary_structurizr_mcp_tools | join(' ') }}
+# Bundled themes, so `theme default` resolves without static.structurizr.com.
+Environment=STRUCTURIZR_THEMES=/usr/local/structurizr-themes
+# Internal network: see boundary_tools_network_name in defaults.
+Network=sovereign-tools.network
+# The image listens on PORT=8080. Stateless Streamable HTTP on /mcp, no auth:
+# loopback is the only control (invariant 5). The gateway is its client.
+PublishPort=127.0.0.1:{{ ports.structurizr_mcp }}:8080
+ReadOnly=true
+# Spring Boot's embedded Tomcat needs a work directory.
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
+DropCapability=ALL
+NoNewPrivileges=true
+PodmanArgs=--memory=768m
+{% include 'quadlets/_tail.j2' %}

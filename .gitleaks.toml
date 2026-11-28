@@ -1,0 +1,17 @@
+# Extends the default rules. The allow-listed values are deliberate test
+# fixtures for the tokenization boundary (llm-hasher) and documentation
+# examples, not credentials.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Redaction test fixtures, documentation examples, public key fingerprints"
+paths = [
+  '''src/llm-hasher/internal/.*_test\.go''',
+  '''src/sovereign-ai-gateway/internal/.*_test\.go''',
+]
+regexes = [
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''QXFTGKPWEJDD8LZVDGYK''',
+  '''63CE457B3C269D011BCD74ABB8AC39B0876D807E''',
+]

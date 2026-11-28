@@ -1,0 +1,53 @@
+---
+- name: Say plainly that nothing was written
+  ansible.builtin.debug:
+    msg:
+      - "CHECK MODE — nothing was written to {{ inventory_hostname }}."
+      - "The package was not installed and no PAM file was changed."
+      - ""
+      - "To apply:  make biopass"
+  when: ansible_check_mode
+  tags: [always]
+
+- name: What to do next
+  ansible.builtin.debug:
+    msg:
+      - "Biopass {{ biopass_version }} installed. PAM scope: {{ biopass_pam_services | join(', ') }}."
+      - "Nothing authenticates by face yet: biopass-helper returns PAM_IGNORE until"
+      - "a config exists, so every listed service still asks for the password."
+      - ""
+      - >-
+        IR emitter — {{ 'CONFIGURED' if (biopass_ir_config_stat.stat.exists | default(false))
+        else 'NOT CONFIGURED YET' }} (interactive, once, as {{ biopass_user }}, before enrolling):
+      - "  linux-enable-ir-emitter configure     (a terminal of at least 100x30)"
+      - "  Pick the BRIO's grey/IR device, then the IR Enabler tool. Answer Y when"
+      - "  the preview flashes. Writes ~/{{ biopass_ir_emitter_config_rel }}."
+      - "  Upstream warns it can corrupt camera firmware. Runbook §4a."
+      - "  The lock-screen hook re-applies it on every unlock; nothing to re-run."
+      - ""
+      - "Enrol (interactive, as {{ biopass_user }}, not declarable here):"
+      - "  1. Start Biopass from the application menu. First launch seeds"
+      - "     ~/.config/com.ticklab.biopass/biopass.db from the pinned models."
+      - "  2. Configuration → Face: pick the BRIO's RGB node, capture."
+      - "  3. Anti-spoofing: enable the model, and set IR Camera to the BRIO's IR"
+      - "     node. Prefer its /dev/v4l/by-id/... name (ls -l /dev/v4l/by-id) over"
+      - "     /dev/videoN: device numbers are not stable on this host. Runbook §4."
+      - "  4. Strategy → leave debug off."
+      - ""
+      - "Test: lock the screen (Meta+L), look at the camera, press Enter."
+      - "Keep a second session (Ctrl+Alt+F3) logged in for the first test."
+      - ""
+      - "Logs:     ~/.local/share/com.ticklab.biopass/logs/ ; journalctl -t kscreenlocker_greet"
+      - "Runbook:  Automation/biopass-install-runbook.md"
+      - "Rollback: ansible-playbook playbooks/biopass.yml -e confirm_apply=true -e biopass_state=absent"
+  when: not ansible_check_mode and biopass_state == 'present'
+  tags: [always]
+
+- name: Note fingerprint auth already in common-auth
+  ansible.builtin.debug:
+    msg: >-
+      pam_fprintd is in common-auth, independently of this role (libpam-fprintd
+      via pam-auth-update). If Biopass fingerprint is enabled as well, upstream
+      says to untick "Fingerprint authentication" in pam-auth-update.
+  when: biopass_fprintd_in_common_auth | default(false) | bool
+  tags: [always]

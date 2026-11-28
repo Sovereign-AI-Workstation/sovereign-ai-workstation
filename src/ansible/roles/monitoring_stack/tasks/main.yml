@@ -1,0 +1,202 @@
+---
+- name: Require pinned image digests
+  ansible.builtin.assert:
+    that: lookup('vars', item.name | replace('-', '_') ~ '_image_digest') is match('^sha256:[0-9a-f]{64}$')
+    fail_msg: "{{ item.name | replace('-', '_') }}_image_digest is not pinned in host_vars; `make` pins it in bin/prereqs."
+    quiet: true
+  loop: "{{ monitoring_stack_containers }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Create the data directories on the sandbox SSD
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+  loop:
+    - "{{ monitoring_stack_data }}"
+    - "{{ monitoring_stack_data }}/prometheus"
+    - "{{ monitoring_stack_data }}/loki"
+    - "{{ monitoring_stack_data }}/grafana"
+
+- name: Create the configuration directories
+  become: false
+  ansible.builtin.file:
+    path: "{{ monitoring_stack_config | expanduser }}/{{ item }}"
+    state: directory
+    mode: "0700"
+  loop: ["", prometheus, loki, blackbox, grafana, grafana/provisioning, grafana/provisioning/datasources,
+         grafana/provisioning/dashboards, grafana/dashboards]
+
+- name: Generate Grafana's admin password and secret key once
+  # Never printed or registered. The admin password is the login for user
+  # "admin": read it from the file. Invariant 4: files, mounted read-only.
+  become: false
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      umask 077
+      d="{{ monitoring_stack_credentials | expanduser }}"
+      r() { head -c "$1" /dev/urandom | base64 -w0 | tr -d '/+=' ; }
+      [ -s "$d/grafana.admin-password" ] || r 18 > "$d/grafana.admin-password"
+      [ -s "$d/grafana.secret-key" ] || r 48 > "$d/grafana.secret-key"
+    executable: /bin/bash
+    creates: "{{ monitoring_stack_credentials | expanduser }}/grafana.secret-key"
+
+- name: Write the configuration files
+  become: false
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ monitoring_stack_config | expanduser }}/{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - {src: prometheus.yml.j2, dest: prometheus/prometheus.yml, unit: prometheus}
+    - {src: loki.yaml.j2, dest: loki/loki.yaml, unit: loki}
+    - {src: blackbox.yml.j2, dest: blackbox/blackbox.yml, unit: blackbox}
+    - {src: grafana/datasources.yaml.j2, dest: grafana/provisioning/datasources/quantum.yaml, unit: grafana}
+    - {src: grafana/dashboards.yaml.j2, dest: grafana/provisioning/dashboards/quantum.yaml, unit: grafana}
+  loop_control:
+    label: "{{ item.dest }}"
+  register: monitoring_stack_configs
+
+- name: Install the dashboards
+  # Grafana re-reads file-provisioned dashboards on its own; no restart.
+  become: false
+  ansible.builtin.copy:
+    src: quantum-overview.json
+    dest: "{{ monitoring_stack_config | expanduser }}/grafana/dashboards/quantum-overview.json"
+    mode: "0644"
+
+- name: Check which images are present
+  become: false
+  ansible.builtin.command:
+    argv: [podman, image, exists, "{{ lookup('vars', _v ~ '_image') | regex_replace(':[^:/]+$', '') }}@{{ lookup('vars', _v ~ '_image_digest') }}"]
+  vars:
+    _v: "{{ item.name | replace('-', '_') }}"
+  loop: "{{ monitoring_stack_containers }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: monitoring_stack_images
+  changed_when: false
+  failed_when: monitoring_stack_images.rc not in [0, 1]
+  check_mode: false
+
+- name: Pull the missing images
+  become: false
+  ansible.builtin.command:
+    argv: [podman, pull, -q, "{{ item.cmd[-1] }}"]
+  loop: "{{ monitoring_stack_images.results | selectattr('rc', 'equalto', 1) | list }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  changed_when: true
+
+- name: Deploy the Quadlets
+  become: false
+  ansible.builtin.template:
+    src: "quadlets/{{ item.name }}.container.j2"
+    dest: "~/.config/containers/systemd/{{ item.name }}.container"
+    mode: "0644"
+  loop: "{{ monitoring_stack_containers }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: monitoring_stack_quadlets
+
+- name: Reload the user manager
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    daemon_reload: true
+  when: monitoring_stack_quadlets.changed  # noqa: no-handler -- must run before the starts below, in this order
+
+- name: Work out which containers need a restart
+  ansible.builtin.set_fact:
+    monitoring_stack_restart: >-
+      {{ ((monitoring_stack_quadlets.results | selectattr('changed') | map(attribute='item.name') | list)
+         + (monitoring_stack_configs.results | selectattr('changed') | map(attribute='item.unit') | list)) | unique }}
+
+- name: Enable the rootless Podman API socket for the exporter
+  # Socket-activated: the API process runs only while a client is connected.
+  # Already enabled on quantum (2026-10-05); declared here so the exporter's
+  # Requires= does not depend on another role having run first.
+  become: false
+  ansible.builtin.systemd_service:
+    name: podman.socket
+    scope: user
+    enabled: true
+    state: started
+  when: not ansible_check_mode
+
+- name: Start the monitoring containers
+  become: false
+  ansible.builtin.systemd_service:
+    name: "{{ item.name }}.service"
+    scope: user
+    state: "{{ 'restarted' if item.name in monitoring_stack_restart else 'started' }}"
+  loop: "{{ monitoring_stack_containers }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not ansible_check_mode
+
+- name: Wait for each container to report ready
+  ansible.builtin.uri:
+    url: "{{ item.ready }}"
+    use_proxy: false
+  register: monitoring_stack_ready
+  retries: 40
+  delay: 3
+  until: monitoring_stack_ready.status == 200
+  loop: "{{ monitoring_stack_containers }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: not ansible_check_mode
+
+- name: Assert every monitoring port is loopback-only (invariant 3)
+  ansible.builtin.include_tasks: "{{ role_path }}/../apps_base/tasks/assert_loopback.yml"
+  vars:
+    apps_port: "{{ item }}"
+  loop:
+    - "{{ ports.prometheus }}"
+    - "{{ ports.loki }}"
+    - "{{ ports.loki_grpc }}"
+    - "{{ ports.grafana }}"
+    - "{{ ports.blackbox }}"
+    - "{{ ports.podman_exporter }}"
+  when: not ansible_check_mode
+
+- name: Read the scrape targets once every target has been scraped
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.prometheus }}/api/v1/targets?state=active"
+    use_proxy: false
+  register: monitoring_stack_targets
+  retries: 6
+  delay: 10
+  until: >-
+    monitoring_stack_targets.json.data.activeTargets
+    | selectattr('health', 'equalto', 'unknown') | list | length == 0
+  when: not ansible_check_mode
+
+- name: Report targets that are down
+  # Reported, not failed: a probe that is down is the monitoring doing its
+  # job (e.g. the hasher answering 503 while Presidio loads).
+  ansible.builtin.debug:
+    msg: >-
+      {{ (monitoring_stack_targets.json.data.activeTargets
+          | rejectattr('health', 'equalto', 'up')
+          | map(attribute='scrapeUrl') | list) or 'every target is up' }}
+  when: not ansible_check_mode
+
+- name: Read the failing health probes
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.prometheus }}/api/v1/query?query=probe_success%3D%3D0"
+    use_proxy: false
+  register: monitoring_stack_probes_down
+  when: not ansible_check_mode
+
+- name: Report failing health probes
+  ansible.builtin.debug:
+    msg: >-
+      {{ (monitoring_stack_probes_down.json.data.result | map(attribute='metric.service') | list)
+         or 'every probe succeeds' }}
+  when: not ansible_check_mode

@@ -1,0 +1,152 @@
+---
+# ---------------- preflight: read-only, runs in --check too ----------------
+
+- name: Assert the listener stays on loopback
+  ansible.builtin.assert:
+    that: openlinkhub_listen_address in ['127.0.0.1', '::1', 'localhost']
+    fail_msg: >-
+      Invariant 3: every listener but Caddy binds loopback.
+      openlinkhub_listen_address is '{{ openlinkhub_listen_address }}'. This
+      daemon gets no Caddy site block and no hostname, and this host is
+      dual-homed, so a non-loopback bind is reachable on two subnets.
+  tags: [always]
+
+- name: Assert DDR4 lighting is not half-configured
+  ansible.builtin.assert:
+    that: not (openlinkhub_memory_enabled | bool) or (openlinkhub_memory_smbus | length > 0)
+    fail_msg: >-
+      openlinkhub_memory_enabled is true but openlinkhub_memory_smbus is empty.
+      Pointing the daemon at the wrong SMBus can stall the bus. Read the bus id
+      from `i2cdetect -l | grep -i piix4` and declare it. Invariant 7.
+  tags: [always]
+
+- name: Enumerate Corsair USB devices
+  ansible.builtin.shell: |
+    set -o pipefail
+    for d in /sys/bus/usb/devices/*/idVendor; do
+      [ -r "$d" ] || continue
+      if [ "$(cat "$d")" = "1b1c" ]; then
+        printf '%s %s\n' "$(cat "$(dirname "$d")/idProduct")" \
+                         "$(cat "$(dirname "$d")/product" 2>/dev/null)"
+      fi
+    done
+  args:
+    executable: /bin/bash
+  register: olh_corsair
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Report the Corsair devices on the bus
+  ansible.builtin.debug:
+    msg: >-
+      Corsair (1b1c) devices: {{ olh_corsair.stdout_lines | length }} —
+      {{ olh_corsair.stdout_lines | join('; ') | default('none', true) }}
+  tags: [always]
+
+- name: Assert the iCUE LINK System Hub is present
+  ansible.builtin.assert:
+    that: olh_corsair.stdout is search('0c3f')
+    fail_msg: >-
+      No 1b1c:0c3f on the USB bus. The iCUE LINK System Hub carries the
+      TITAN 360 RX pump, the three radiator fans and the five RX140 chassis
+      fans. Without it this role controls nothing.
+  tags: [always]
+
+# --- what is already on disk --------------------------------------------------
+
+- name: Inspect the existing install
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ openlinkhub_prefix }}"
+    - "{{ openlinkhub_binary }}"
+    - "{{ openlinkhub_prefix }}/database"
+    - "{{ openlinkhub_unit_path }}"
+  register: olh_existing
+  changed_when: false
+  tags: [always]
+
+- name: Hold what was found
+  ansible.builtin.set_fact:
+    olh_prefix_stat: "{{ olh_existing.results[0].stat }}"
+    olh_binary_stat: "{{ olh_existing.results[1].stat }}"
+    olh_database_stat: "{{ olh_existing.results[2].stat }}"
+    olh_unit_stat: "{{ olh_existing.results[3].stat }}"
+  tags: [always]
+
+- name: Report the existing install
+  ansible.builtin.debug:
+    msg: >-
+      {{ openlinkhub_prefix }}:
+      {{ 'absent — fresh install' if not olh_prefix_stat.exists else
+         ('present, binary ' ~ ('OK' if olh_binary_stat.exists else 'MISSING (this is the 203/EXEC)')
+          ~ ', database ' ~ ('present — fan curves and device profiles will be preserved'
+                             if olh_database_stat.exists else 'absent')
+          ~ ', unit ' ~ ('present' if olh_unit_stat.exists else 'absent')) }}
+  tags: [always]
+
+# Nothing but this role should be writing here, and an unmanaged install with a
+# populated database is the one case where a careless re-extract loses work.
+- name: Warn when a populated database is about to be preserved through a re-extract
+  ansible.builtin.debug:
+    msg: >-
+      database/ exists and is excluded from the re-extract, along with
+      config.json, dashboard.json and display.json. If the September profiles
+      turn out to be unreadable by {{ openlinkhub_version }}, that is a restore
+      from backup, not something this role can undo.
+  when: olh_database_stat.exists | default(false)
+  tags: [always]
+
+- name: Look for a running OpenRGB
+  ansible.builtin.shell: pgrep -a -i openrgb || true
+  args:
+    executable: /bin/bash
+  register: olh_openrgb
+  changed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Report the OpenRGB state
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'OpenRGB is running and holds the hidraw nodes: '
+         ~ (olh_openrgb.stdout_lines | join('; '))
+         ~ ' — it will be stopped and disabled'
+         if olh_openrgb.stdout | length > 0 else
+         'OpenRGB is not running' }}
+  tags: [always]
+
+- name: Look for the handbook's artifacts
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ openlinkhub_handbook_artifacts }}"
+  register: olh_handbook
+  changed_when: false
+  tags: [always]
+
+- name: Report the handbook's artifacts
+  ansible.builtin.debug:
+    msg: >-
+      Handbook leftovers present:
+      {{ olh_handbook.results | selectattr('stat.exists') | map(attribute='item') | list }}
+  tags: [always]
+
+- name: Check for amd-smi
+  ansible.builtin.stat:
+    path: "{{ openlinkhub_amdsmi_path }}"
+  register: olh_amdsmi
+  when: openlinkhub_amdsmi_path | length > 0
+  changed_when: false
+  tags: [always]
+
+- name: Report whether GPU temperature will be available
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'amd-smi at ' ~ openlinkhub_amdsmi_path ~ ' — chassis fans can follow GPU temperature'
+         if (olh_amdsmi.stat.exists | default(false)) else
+         'No amd-smi at ' ~ openlinkhub_amdsmi_path ~ ' — fan curves will have CPU and'
+         ~ ' coolant temperature only. On this host the thermal load is the 7900 XTX,'
+         ~ ' so correct the path or install the ROCm CLI before building curves.' }}
+  tags: [always]

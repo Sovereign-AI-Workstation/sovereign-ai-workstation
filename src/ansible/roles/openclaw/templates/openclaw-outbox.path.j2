@@ -1,0 +1,13 @@
+# {{ ansible_managed }}
+# Group-read for new reports (ADR-0001 A7). OpenClaw's write tool creates files
+# 0600 whatever the unit's UMask (observed on quantum 2026-10-15), so the 2750
+# outbox and the operator's membership of {{ openclaw_group }} gave no read access.
+[Unit]
+Description=OpenClaw outbox: make new reports group-readable
+
+[Path]
+PathChanged={{ openclaw_outbox }}
+Unit=openclaw-outbox.service
+
+[Install]
+WantedBy=paths.target

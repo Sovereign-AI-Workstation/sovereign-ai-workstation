@@ -1,0 +1,33 @@
+{
+  "servers": [
+    {
+      "name": "filesystem",
+      "command": "podman-remote",
+      "args": [
+        "--url", "unix:///run/podman/podman.sock",
+        "run",
+        "--rm",
+        "--interactive",
+        "--userns=keep-id",
+        "--network=host",
+        "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+        "--cap-drop=ALL",
+        "--security-opt", "no-new-privileges",
+        "--memory=512m",
+        "--pids-limit=128",
+        "--volume", "/srv/projects:/srv/projects:rw,Z",
+        "--env", "SECURE_MOUNT_PATH=/srv/projects",
+        "--env", "HASHER_ENDPOINT=http://127.0.0.1:8081/v1",
+        "--env", "TOKENIZATION_MODE=enforce",
+        "--env", "LOG_LEVEL=info",
+        "localhost/sovereign-mcp-filesystem:1.0.0"
+      ],
+      "env": ["HOME=/tmp"]
+    },
+    {
+      "name": "structurizr",
+      "url": "http://127.0.0.1:8091/mcp"
+    }
+  ]
+}

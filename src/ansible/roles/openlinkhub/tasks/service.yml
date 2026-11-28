@@ -1,0 +1,19 @@
+---
+- name: Deploy the system unit
+  ansible.builtin.template:
+    src: OpenLinkHub.service.j2
+    dest: "{{ openlinkhub_unit_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: [systemd-reload, restart-openlinkhub]
+
+- name: Flush handlers so the unit is on disk and reloaded before it is enabled
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start OpenLinkHub
+  ansible.builtin.systemd_service:
+    name: "{{ openlinkhub_unit_name }}"
+    enabled: true
+    state: started
+  when: not ansible_check_mode

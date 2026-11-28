@@ -1,0 +1,4 @@
+---
+# Restarts are tasks (tasks/main.yml): which container restarts depends on
+# which of its files changed.
+[]

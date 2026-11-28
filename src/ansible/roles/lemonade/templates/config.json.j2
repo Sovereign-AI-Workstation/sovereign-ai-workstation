@@ -1,0 +1,9 @@
+{
+  "offline": {{ (not _lemonade_fetch) | to_json }},
+  "no_fetch_executables": {{ (not _lemonade_fetch) | to_json }},
+  "inhibit_suspend": false,
+  "cloud_providers": [],
+  "sdcpp": {
+    "backend": "{{ lemonade_sdcpp_backend }}"
+  }
+}

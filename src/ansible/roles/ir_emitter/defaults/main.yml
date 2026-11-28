@@ -1,0 +1,32 @@
+---
+# ==============================================================================
+# ir_emitter — linux-enable-ir-emitter for UVC IR cameras (the BRIO's IR node)
+# ==============================================================================
+# Upstream: https://github.com/EmixamPP/linux-enable-ir-emitter (read 2026-10-07)
+#
+# Installs the pinned binary and publishes a ROOT-OWNED copy of the user's
+# camera configuration. `configure` is interactive and stays with the user (it
+# walks the camera's vendor controls and asks whether the emitter flashes;
+# upstream warns it can corrupt firmware — on 2026-10-07 it wedged the BRIO
+# until an unplug). `run` re-applies the saved control and is what PAM calls.
+#
+# Why a root-owned copy: the PAM hook may run as root (sddm, or sudo if ever in
+# scope). A config the user can edit would let any process running as the user
+# choose which UVC controls root writes to which device. The copy is refreshed
+# from the user's file on every run of this role, so `configure` + `make` is
+# the update path.
+#
+# 7.0.0-beta2, not 6.1.2: upstream's README directs users to 7.0, which keys
+# the camera by /dev/v4l/by-id (enumeration is not stable on quantum) and is a
+# single binary with no unit.
+# ==============================================================================
+ir_emitter_state: present
+ir_emitter_tag: ""                 # pins in host_vars
+ir_emitter_asset: ""
+ir_emitter_sha256: ""
+ir_emitter_version_string: ""
+ir_emitter_bin: /usr/local/bin/linux-enable-ir-emitter
+ir_emitter_cache_dir: /var/cache/ir-emitter
+ir_emitter_user: "{{ admin_user }}"
+ir_emitter_user_config_rel: .config/linux-enable-ir-emitter.toml
+ir_emitter_system_config: /etc/linux-enable-ir-emitter.toml

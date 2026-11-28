@@ -1,0 +1,13 @@
+---
+- name: Pre-flight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [tetragon-preflight]
+- name: Install
+  ansible.builtin.import_tasks: install.yml
+  tags: [tetragon-install]
+- name: Configure and load policies
+  ansible.builtin.import_tasks: config.yml
+  tags: [tetragon-config]
+- name: Verify
+  ansible.builtin.import_tasks: verify.yml
+  tags: [always, tetragon-verify]

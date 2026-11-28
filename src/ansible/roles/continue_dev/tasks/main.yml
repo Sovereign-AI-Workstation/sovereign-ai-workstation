@@ -1,0 +1,52 @@
+---
+- name: Find the VS Code CLI
+  become: false
+  ansible.builtin.command:
+    argv: [bash, -c, "command -v {{ continue_dev_code_cli }}"]
+  register: continue_dev_cli
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Require VS Code
+  ansible.builtin.assert:
+    that: continue_dev_cli.rc == 0
+    fail_msg: "`{{ continue_dev_code_cli }}` is not on PATH; install VS Code first."
+    quiet: true
+
+- name: Read the installed extensions
+  become: false
+  ansible.builtin.command:
+    argv: ["{{ continue_dev_code_cli }}", --list-extensions, --show-versions]
+  register: continue_dev_installed
+  changed_when: false
+  check_mode: false
+
+- name: Install the pinned Continue extension
+  become: false
+  ansible.builtin.command:
+    argv: ["{{ continue_dev_code_cli }}", --install-extension, "{{ continue_dev_extension }}@{{ continue_dev_version }}", --force]
+  changed_when: true
+  when: (continue_dev_extension ~ '@' ~ continue_dev_version) | lower not in (continue_dev_installed.stdout_lines | map('lower') | list)
+
+- name: Create the Continue directory
+  become: false
+  ansible.builtin.file:
+    path: ~/.continue
+    state: directory
+    mode: "0700"
+
+- name: Write the Continue configuration
+  become: false
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: ~/.continue/config.yaml
+    mode: "0600"
+
+- name: Note what this role does not cover
+  ansible.builtin.debug:
+    msg: >-
+      Continue {{ continue_dev_version }} is the final upstream release (archived
+      repository, no security fixes). VS Code may auto-update it to a
+      pre-release; turn off auto-update for this extension in VS Code
+      (Extensions view, gear menu) to keep the pin.

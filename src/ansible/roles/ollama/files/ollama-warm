@@ -1,0 +1,58 @@
+#!/bin/bash
+# /usr/local/libexec/ollama-warm — managed by roles/ollama.
+# Status: UNTESTED on quantum (written 2026-10-16).
+# Reads the GGUF blobs of OLLAMA_WARM_MODELS (space-separated) into the page
+# cache, so the first load after boot comes from RAM, not the ntfs3 store.
+# Nothing is pinned; the kernel reclaims the pages under memory pressure.
+# Reads manifests and blobs only: no daemon call, no network, no GPU. Run by ollama-warm.service at
+# idle I/O and CPU priority. A model it cannot resolve is skipped with a
+# warning; exceeding the budget fails before anything is read.
+set -euo pipefail
+
+warn() { echo "ollama-warm: $*" >&2; }
+fail() { warn "$*"; exit 1; }
+
+models="${OLLAMA_WARM_MODELS:-}"
+[[ -n "$models" ]] || { echo "ollama-warm: nothing to warm"; exit 0; }
+budget_gib="${OLLAMA_WARM_BUDGET_GIB:-40}"
+[[ "$budget_gib" =~ ^[0-9]+$ ]] || fail "OLLAMA_WARM_BUDGET_GIB must be an integer"
+store="${OLLAMA_MODELS:-}"
+[[ -d "$store/manifests" ]] || fail "OLLAMA_MODELS='${store}' has no manifests/"
+
+# name[:tag] -> manifest path, as Ollama lays it out:
+#   qwen3.8:27b            registry.ollama.ai/library/qwen3.8/27b
+#   qllama/bge-m3          registry.ollama.ai/qllama/bge-m3/latest
+#   host.tld/ns/name:tag   host.tld/ns/name/tag
+# Derived models (POST /api/create) live under registry.ollama.ai/library too.
+manifest_of() {
+  local m="$1" name tag
+  name="${m%%:*}"; tag="latest"; [[ "$m" == *:* ]] && tag="${m##*:}"
+  case "$name" in
+    */*/*) echo "$store/manifests/$name/$tag" ;;
+    */*)   echo "$store/manifests/registry.ollama.ai/$name/$tag" ;;
+    *)     echo "$store/manifests/registry.ollama.ai/library/$name/$tag" ;;
+  esac
+}
+
+blobs=(); total=0
+for m in $models; do
+  [[ "$m" =~ ^[A-Za-z0-9._:/-]+$ && "$m" != *..* ]] || { warn "skip '$m': illegal name"; continue; }
+  mf="$(manifest_of "$m")"
+  [[ -f "$mf" ]] || { warn "skip '$m': no manifest at $mf"; continue; }
+  d="$(jq -r '.layers[] | select(.mediaType=="application/vnd.ollama.image.model") | .digest' "$mf" | head -1)"
+  [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { warn "skip '$m': no model layer"; continue; }
+  b="$store/blobs/${d/:/-}"
+  [[ -f "$b" ]] || { warn "skip '$m': blob $b missing"; continue; }
+  blobs+=("$b"); total=$(( total + $(stat -c %s "$b") ))
+done
+(( ${#blobs[@]} > 0 )) || { echo "ollama-warm: no blob resolved"; exit 0; }
+(( total <= budget_gib * 1024**3 )) \
+  || fail "warm set is $(( total / 1024**3 )) GiB, over the ${budget_gib} GiB budget; nothing read"
+
+before=$(awk '/^Cached:/{print $2}' /proc/meminfo)
+t0=$(date +%s)
+for b in "${blobs[@]}"; do
+  dd if="$b" of=/dev/null bs=16M status=none
+done
+after=$(awk '/^Cached:/{print $2}' /proc/meminfo)
+echo "ollama-warm: ${#blobs[@]} blob(s), $(( total / 1024**3 )) GiB read in $(( $(date +%s) - t0 )) s; Cached ${before} -> ${after} kB"

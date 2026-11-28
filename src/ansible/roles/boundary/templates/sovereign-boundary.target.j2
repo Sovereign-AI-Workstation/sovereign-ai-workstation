@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+# Groups the boundary containers: start, stop or restart them together.
+#   systemctl --user stop sovereign-boundary.target
+# Each service is PartOf= this target, so stopping it stops them all.
+[Unit]
+Description=Sovereign boundary stack (gateway, llm-hasher, Presidio, Databunker, diagrams)
+Wants={% for s in boundary_services %}{{ s.unit }}.service{{ ' ' if not loop.last }}{% endfor %}
+{{ '' }}
+[Install]
+WantedBy=default.target

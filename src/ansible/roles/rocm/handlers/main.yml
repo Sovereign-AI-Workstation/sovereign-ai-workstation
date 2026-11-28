@@ -1,0 +1,6 @@
+---
+- name: Reload the ROCm AppArmor profiles
+  ansible.builtin.command:
+    argv: [apparmor_parser, -r, "{{ item }}"]
+  loop: "{{ rocm_profile_files | default([]) }}"
+  changed_when: true

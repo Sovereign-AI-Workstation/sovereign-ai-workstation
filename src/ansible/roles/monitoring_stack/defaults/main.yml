@@ -1,0 +1,49 @@
+---
+# Rootless Quadlets of admin_user on the host network, each bound to
+# 127.0.0.1 by its own flag (invariant 3, asserted after start). Host network
+# because they scrape and probe services on the host's loopback.
+# Status: UNTESTED on quantum.
+monitoring_stack_data: "{{ apps_data_root }}/monitoring"          # sandbox SSD
+monitoring_stack_config: "~{{ admin_user }}/.config/sovereign-monitoring"
+monitoring_stack_credentials: "~{{ admin_user }}/.config/sovereign-stack/credentials"
+monitoring_stack_retention_days: 30
+monitoring_stack_scrape_interval: 15s
+monitoring_stack_grafana_url: https://grafana.sovereign.local
+monitoring_stack_root_ca: /etc/step-ca/certs/root_ca.crt
+
+# Containers: name, image variables, the uid the image runs as (mapped to
+# admin_user with keep-id so bind-mounted data stays owned by that user).
+monitoring_stack_containers:
+  - {name: prometheus, uid: 65534, ready: "http://127.0.0.1:{{ ports.prometheus }}/-/ready"}
+  - {name: loki, uid: 10001, ready: "http://127.0.0.1:{{ ports.loki }}/ready"}
+  - {name: grafana, uid: 472, ready: "http://127.0.0.1:{{ ports.grafana }}/api/health"}
+  - {name: blackbox, uid: 65534, ready: "http://127.0.0.1:{{ ports.blackbox }}/-/healthy"}
+  # Needs the rootless API socket; the role enables podman.socket first.
+  - {name: podman-exporter, uid: "{{ admin_uid }}", requires: podman.socket, ready: "http://127.0.0.1:{{ ports.podman_exporter }}/metrics"}
+
+# What Prometheus scrapes directly.
+monitoring_stack_scrape_targets:
+  - {job: prometheus, target: "127.0.0.1:{{ ports.prometheus }}"}
+  - {job: node, target: "127.0.0.1:{{ ports.node_exporter }}"}
+  - {job: alloy, target: "127.0.0.1:{{ ports.alloy }}"}
+  - {job: loki, target: "127.0.0.1:{{ ports.loki }}"}
+  - {job: grafana, target: "127.0.0.1:{{ ports.grafana }}"}
+  - {job: blackbox, target: "127.0.0.1:{{ ports.blackbox }}"}
+  - {job: podman, target: "127.0.0.1:{{ ports.podman_exporter }}"}
+  - {job: caddy, target: "127.0.0.1:{{ ports.caddy_admin }}"}
+  - {job: tetragon, target: "127.0.0.1:{{ ports.tetragon_metrics }}"}
+
+# Health probes through blackbox: up/down, latency, TLS expiry. The mTLS sites
+# are probed at their backends; through Caddy they need a client certificate.
+monitoring_stack_probes:
+  - {name: gateway, module: http_2xx, url: "http://127.0.0.1:{{ ports.gateway }}/readyz"}
+  - {name: llm-hasher, module: http_2xx, url: "http://127.0.0.1:{{ ports.llm_hasher }}/readyz"}
+  - {name: presidio, module: http_2xx, url: "http://127.0.0.1:{{ ports.presidio_analyzer }}/health"}
+  - {name: ollama, module: http_2xx, url: "http://127.0.0.1:{{ ports.ollama }}/api/version"}
+  - {name: step-ca, module: https_ca, url: "https://127.0.0.1:{{ ports.step_ca }}/health"}
+  - {name: open-webui, module: https_ca, url: "https://openwebui.sovereign.local/health"}
+  - {name: anythingllm, module: https_ca, url: "https://anythingllm.sovereign.local/api/ping"}
+  - {name: open-notebook, module: https_ca, url: "https://notebook.sovereign.local/"}
+  - {name: grafana, module: https_ca, url: "https://grafana.sovereign.local/api/health"}
+  - {name: structurizr, module: http_2xx, url: "http://127.0.0.1:{{ ports.structurizr }}/"}
+  - {name: kroki, module: http_2xx, url: "http://127.0.0.1:{{ ports.kroki }}/health"}

@@ -1,0 +1,24 @@
+---
+# WebHID / WebUSB access for the logged-in desktop user, so Chrome can
+# configure peripherals (Keychron keyboards via Keychron Launcher / VIA,
+# Pwnage mice) without root.
+#
+# present | absent. absent removes the rule and re-triggers udev (rollback).
+webusb_state: present
+
+webusb_rules_path: /etc/udev/rules.d/70-webusb.rules
+
+# Empty list: the rule as requested, every hidraw and every USB device.
+# Non-empty: one hidraw + one usb line per vendor ID (4 hex digits, lowercase),
+# and nothing else gets the uaccess tag from this file. Recommended once the
+# vendor IDs are read from `lsusb` — see the risk note in the rules template.
+#   webusb_vendors: ["3434"]          # Keychron; add the Pwnage ID from lsusb
+webusb_vendors: []
+
+# Re-apply the rule to devices already plugged in. Without it the ACL appears
+# only after a replug or a reboot.
+webusb_trigger: true
+
+# Fail the run if no hidraw node carries the uaccess tag afterwards.
+# Only meaningful when a HID device is attached and a graphical session is active.
+webusb_verify_strict: true

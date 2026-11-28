@@ -1,0 +1,173 @@
+---
+# ==============================================================================
+# howdy — IR face authentication through PAM (boltgolt/howdy 3.0, from source)
+# ==============================================================================
+# Upstream: https://github.com/boltgolt/howdy (read 2026-10-07)
+#
+# Why from source:
+#   - Ubuntu's archive has no howdy. ppa:boltgolt/howdy publishes 2.6.1 (2020)
+#     up to questing and nothing for resolute; its 3.0.0 upload is focal-only.
+#   - 2.6.1's postinst pip-installs dlib into the system Python, which PEP 668
+#     refuses on 26.04.
+#   - 3.0.0 is master at d3ab993 (debian/changelog: "howdy (3.0.0)"); there is
+#     no v3 tag. It is a meson build: a C++ PAM module (pam_howdy.so) that
+#     spawns compare.py under a configurable Python.
+#
+# Why Howdy fits the BRIO where Biopass did not: Howdy opens the configured
+# device_path directly through OpenCV/V4L2, so the BRIO's GREY IR node
+# (video-index2) is usable. Biopass went through libcamera, which exposes the
+# BRIO as one camera with no GREY stream (Biopass findings, 2026-10-07).
+#
+# Trust model, and why it differs from Biopass (Risk Register §16):
+#   - config.ini, the face models, the Python sources, the venv and the PAM
+#     module are all root-owned and not writable by the user. Nothing the user
+#     can edit decides the outcome; the only user-controlled input is the
+#     camera image itself.
+#   - pam_howdy spawns compare.py with an EMPTY environment (posix_spawnp,
+#     envp=nullptr, pam/main.cc), so PYTHONPATH and friends do not carry over.
+#   - So adding sudo/polkit is no longer a user->root escalation path. It is
+#     still a presentation-attack surface at the console, now guarding root.
+#     That remains a deliberate choice: howdy_allow_privileged_services.
+#
+# Built as root: the result is a PAM module root loads anyway, so building it
+# as root adds no trust; building it as the user would let the user tamper with
+# what root then installs.
+# ==============================================================================
+
+howdy_state: present
+# absent keeps /etc/howdy (config and enrolled face models) unless this is true.
+howdy_purge_models: false
+
+howdy_repo: https://github.com/boltgolt/howdy.git
+howdy_version: ""                     # full commit SHA, pinned in host_vars
+
+# dlib: Ubuntu has no python3-dlib, so it is built from the PyPI sdist into a
+# dedicated venv. --system-site-packages gives the venv the distro's cv2 and
+# numpy (python3-opencv, python3-numpy). --no-build-isolation: the sdist's
+# build-requires (setuptools, wheel, packaging, cmake) would otherwise be
+# fetched unpinned from PyPI; the distro packages are used instead.
+howdy_dlib_version: ""                # host_vars
+howdy_dlib_sha256: ""                 # host_vars (sdist)
+howdy_venv: /opt/howdy/venv
+# The distro interpreter: python3-opencv and python3-numpy are built for it.
+howdy_base_python: /usr/bin/python3
+howdy_python: "{{ howdy_venv }}/bin/python3"
+# 2 cores: ~25 min in Claude's container; expect a few minutes on the 5900X.
+howdy_dlib_build_timeout: 5400
+
+# dlib model files (davisking/dlib-models), pinned by commit and digest.
+howdy_dlib_models_commit: ""          # host_vars
+howdy_dlib_models: {}                 # host_vars: {name.dat.bz2: sha256}
+
+howdy_build_deps:
+  - build-essential
+  - cmake
+  - meson
+  - ninja-build
+  - pkg-config
+  - git
+  - bzip2
+  - libpam0g-dev
+  - libinih-dev          # provides INIReader.pc, so meson needs no wrapdb download
+  - libevdev-dev
+  - python3-dev
+  - python3-venv
+  - python3-setuptools
+  - python3-wheel
+  - python3-packaging
+  - python3-opencv
+  - python3-numpy
+  - libopenblas-dev
+  - liblapack-dev
+  - v4l-utils
+
+# --- Layout -------------------------------------------------------------------
+# Everything outside dpkg's tree. The PAM module is referenced by absolute
+# path, so it need not sit in the libpam search directory.
+howdy_prefix: /usr/local
+howdy_py_sources_parent: /usr/local/lib          # -> /usr/local/lib/howdy
+howdy_py_dir: "{{ howdy_py_sources_parent }}/howdy"
+howdy_pam_dir: /usr/local/lib/security
+howdy_pam_module: "{{ howdy_pam_dir }}/pam_howdy.so"
+howdy_bin: /usr/local/bin/howdy
+howdy_config_dir: /etc/howdy
+howdy_config_file: "{{ howdy_config_dir }}/config.ini"
+howdy_models_dir: "{{ howdy_config_dir }}/models"
+howdy_dlib_data_dir: /usr/local/share/howdy/dlib-data
+howdy_log_path: /var/log/howdy
+howdy_cache_dir: /var/cache/howdy
+howdy_src_dir: "{{ howdy_cache_dir }}/src"
+howdy_build_dir: "{{ howdy_cache_dir }}/build"
+howdy_stage_dir: "{{ howdy_cache_dir }}/stage"
+howdy_build_stamp: "{{ howdy_py_dir }}/.ansible-build"
+
+howdy_meson_options:
+  - "--prefix={{ howdy_prefix }}"
+  - "--buildtype=release"
+  - "--wrap-mode=nodownload"
+  - "-Dpython_path={{ howdy_python }}"
+  - "-Dpy_sources_dir={{ howdy_py_sources_parent }}"
+  - "-Dpam_dir={{ howdy_pam_dir }}"
+  - "-Dconfig_dir={{ howdy_config_dir }}"
+  - "-Duser_models_dir={{ howdy_models_dir }}"
+  - "-Ddlib_data_dir={{ howdy_dlib_data_dir }}"
+  - "-Dlog_path={{ howdy_log_path }}"
+  - "-Dinstall_pam_config=false"
+# Rebuild when the commit or any option changes.
+howdy_build_id: "{{ howdy_version }} {{ howdy_meson_options | join(' ') }}"
+
+# Taken from the meson DESTDIR stage. howdy-gtk is deliberately not installed:
+# compare.py spawns it if found, and the lock screen has no use for a GTK
+# window. (It shares install tags with howdy, so tags cannot exclude it.)
+howdy_stage_files:
+  - {src: "{{ howdy_pam_module }}", mode: "0644"}
+  - {src: "{{ howdy_bin }}", mode: "0755"}
+  - {src: "{{ howdy_prefix }}/share/man/man1/howdy.1", mode: "0644"}
+
+# --- Configuration (config.ini) -------------------------------------------------
+# Managed key by key; anything not listed keeps upstream's default.
+# The BRIO's IR node by its stable name. /dev/videoN is not stable here.
+howdy_device_path: ""                 # host_vars
+howdy_config:
+  - {section: core, option: workaround, value: "off"}
+  - {section: core, option: detection_notice, value: "false"}
+  - {section: core, option: abort_if_ssh, value: "true"}
+  - {section: core, option: disabled, value: "false"}
+  - {section: video, option: device_path, value: "{{ howdy_device_path }}"}
+  - {section: video, option: device_format, value: v4l2}
+  - {section: video, option: recording_plugin, value: opencv}
+  - {section: video, option: certainty, value: "3.5"}
+  - {section: video, option: timeout, value: "4"}
+  - {section: video, option: dark_threshold, value: "60"}
+  - {section: snapshots, option: save_failed, value: "false"}
+  - {section: snapshots, option: save_successful, value: "false"}
+
+# --- PAM scope ----------------------------------------------------------------
+# kde = the Plasma screen locker (runs as the user). Kubuntu 26.04 ships no
+# /etc/pam.d/kde; it is created from /etc/pam.d/other (four common-* includes)
+# plus the Howdy lines, and deleted again on removal.
+howdy_pam_services: [kde]
+howdy_pam_services_unprivileged: [kde, sddm]
+# sudo, su, polkit-1, sshd: face (presentation-attack surface) guarding root.
+howdy_allow_privileged_services: false
+howdy_pam_create_from_other: [kde]
+howdy_pam_other_expected:
+  - "@include common-auth"
+  - "@include common-account"
+  - "@include common-password"
+  - "@include common-session"
+howdy_pam_marker: "managed by ansible: howdy"
+howdy_pam_created_marker: "created by ansible: howdy"
+howdy_tab: "\t"
+howdy_pam_line: >-
+  {{ ['auth', 'sufficient', howdy_pam_module, '# ' ~ howdy_pam_marker] | join(howdy_tab) }}
+
+# IR emitter hook: re-arms the BRIO's emitter right before Howdy opens the IR
+# node (roles/ir_emitter). `optional`: a failure is ignored and Howdy then sees
+# a dark frame and fails, falling through to the password.
+howdy_ir_hook: true
+howdy_ir_marker: "managed by ansible: howdy-ir"
+howdy_ir_pam_line: >-
+  {{ ['auth', 'optional',
+      'pam_exec.so quiet ' ~ ir_emitter_bin ~ ' run --config ' ~ ir_emitter_system_config,
+      '# ' ~ howdy_ir_marker] | join(howdy_tab) }}

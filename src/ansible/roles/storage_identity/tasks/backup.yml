@@ -1,0 +1,32 @@
+---
+# Timeshift is not installed and no restore has ever been tested (D12), so a
+# guarded change copies what it touches aside first. Skipped under --check by
+# the caller: in a dry run there is nothing to protect.
+- name: Create the pre-change backup directory
+  ansible.builtin.file:
+    path: "{{ storage_backup_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Copy fstab, group and passwd aside before editing
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ storage_backup_dir }}/{{ item | basename }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0600"
+  loop: [/etc/fstab, /etc/group, /etc/passwd]
+
+# The live mount options, recorded from facts rather than parsed out of
+# findmnt. Informational: it must never be able to abandon a run midway.
+- name: Record the live mount options alongside the backup
+  ansible.builtin.copy:
+    dest: "{{ storage_backup_dir }}/mounts-before.yml"
+    content: "{{ ansible_facts.mounts | to_nice_yaml }}"
+    owner: root
+    group: root
+    mode: "0600"
+  failed_when: false

@@ -1,0 +1,4 @@
+---
+# src/ is three levels above any role directory. role_path is stable whichever
+# playbook includes the role, unlike playbook_dir.
+sovereign_src_root: "{{ (role_path ~ '/../../..') | realpath }}"

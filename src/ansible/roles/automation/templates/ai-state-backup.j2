@@ -1,0 +1,28 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# D12: scope undefined, restore never tested, target 457 GiB since 2026-09-27.
+set -euo pipefail
+BACKUP_DIR="{{ backup_dir }}"
+RETENTION_DAYS={{ backup_retention_days }}
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+
+if ! mountpoint -q /var/backups; then
+    echo "[ERROR] /var/backups is not a mount point; refusing to write to the root disk." >&2
+    exit 1
+fi
+mkdir -p "${BACKUP_DIR}"
+
+backup_sqlite() {
+    local db_path="$1" label="$2"
+    local dest="${BACKUP_DIR}/${label}_backup_${TIMESTAMP}.sqlite"
+    if [ -f "${db_path}" ]; then
+        sqlite3 "${db_path}" ".backup '${dest}'"
+        gzip -f "${dest}"
+    else
+        echo "[WARN] ${db_path} not present; skipping ${label}." >&2
+    fi
+}
+{% for db in backup_databases %}
+backup_sqlite "{{ db.path }}" "{{ db.label }}"
+{% endfor %}
+find "${BACKUP_DIR}" -type f -name '*.sqlite.gz' -mtime "+${RETENTION_DAYS}" -delete

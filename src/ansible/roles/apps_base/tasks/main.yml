@@ -1,0 +1,44 @@
+---
+# Shared by open_webui, anythingllm, open_notebook and continue_dev.
+- name: Let the admin user's Quadlets run without a login session
+  ansible.builtin.command:
+    argv: [loginctl, enable-linger, "{{ admin_user }}"]
+    creates: "/var/lib/systemd/linger/{{ admin_user }}"
+
+- name: Create the Quadlet and credential directories
+  become: false
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - ~/.config/containers/systemd
+    - "~{{ admin_user }}/.config/sovereign-stack/credentials"
+
+- name: Check which app models Ollama already has
+  ansible.builtin.uri:
+    url: "{{ apps_ollama_url }}/api/show"
+    method: POST
+    body_format: json
+    body: {model: "{{ item }}"}
+    status_code: [200, 404]
+    use_proxy: false
+  loop: "{{ apps_ollama_models }}"
+  register: apps_base_models_present
+  check_mode: false
+
+- name: Pull the missing models (embeddings, autocomplete)
+  # Through the Ollama daemon, the only process here that talks to the model
+  # registry. Can take minutes; nothing streams back.
+  ansible.builtin.uri:
+    url: "{{ apps_ollama_url }}/api/pull"
+    method: POST
+    body_format: json
+    body: {model: "{{ item.item }}", stream: false}
+    timeout: 3600
+    use_proxy: false
+  loop: "{{ apps_base_models_present.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.status == 404
+  changed_when: true

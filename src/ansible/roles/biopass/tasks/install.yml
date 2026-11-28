@@ -1,0 +1,54 @@
+---
+- name: Create the package cache directory
+  ansible.builtin.file:
+    path: "{{ biopass_cache_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check whether the cache directory exists yet
+  ansible.builtin.stat:
+    path: "{{ biopass_cache_dir }}"
+  register: biopass_cache_dir_stat
+
+- name: Fetch the pinned package
+  when: biopass_cache_dir_stat.stat.exists
+  ansible.builtin.get_url:
+    url: "{{ biopass_release_base }}/{{ biopass_deb_name }}"
+    dest: "{{ biopass_cache_dir }}/{{ biopass_deb_name }}"
+    checksum: "sha256:{{ biopass_deb_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Check the package is on disk
+  ansible.builtin.stat:
+    path: "{{ biopass_cache_dir }}/{{ biopass_deb_name }}"
+  register: biopass_deb_stat
+
+# Recommends off: fprintd Recommends libpam-fprintd, whose pam-auth-update
+# profile would put fingerprint auth into common-auth.
+# SUDO_USER is set explicitly so the postinst's model script targets the
+# enrolling user's home (where models.yml has already put every file) rather
+# than depending on how Ansible escalated.
+- name: Install the package
+  ansible.builtin.apt:
+    deb: "{{ biopass_cache_dir }}/{{ biopass_deb_name }}"
+    install_recommends: "{{ biopass_install_recommends }}"
+  environment:
+    SUDO_USER: "{{ biopass_user }}"
+  when: biopass_deb_stat.stat.exists
+
+- name: Install the enrolment tools
+  ansible.builtin.apt:
+    name: "{{ biopass_extra_packages }}"
+    state: present
+    install_recommends: false
+
+- name: Say why the install was not simulated
+  ansible.builtin.debug:
+    msg: >-
+      CHECK MODE: {{ biopass_deb_name }} is not downloaded yet, so the install
+      cannot be simulated. The diff above for get_url is the download.
+  when: not biopass_deb_stat.stat.exists

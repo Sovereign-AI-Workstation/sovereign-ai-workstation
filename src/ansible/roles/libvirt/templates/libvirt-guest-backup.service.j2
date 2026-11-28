@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Back up shut-off libvirt guests: disk, domain XML, NVRAM, vTPM state
+After=libvirtd.service
+Wants=libvirtd.service
+RequiresMountsFor=/var/backups {{ libvirt_vm_root }}
+
+[Service]
+Type=oneshot
+ExecStart={{ libvirt_backup_script }}
+Nice=19
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths={{ libvirt_backup_dir }}

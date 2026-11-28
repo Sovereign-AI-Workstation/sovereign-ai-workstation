@@ -1,0 +1,21 @@
+---
+# Included by the app roles with apps_port set.
+- name: List listeners on :{{ apps_port }}
+  ansible.builtin.command:
+    argv: [ss, -tlnH, "sport = :{{ apps_port }}"]
+  register: apps_base_listen
+  changed_when: false
+  # A service just (re)started may need a few seconds to bind.
+  retries: 15
+  delay: 2
+  until: apps_base_listen.stdout | length > 0
+
+- name: Assert a loopback-only listener on :{{ apps_port }}
+  ansible.builtin.assert:
+    that:
+      - apps_base_listen.stdout | length > 0
+      - >-
+        apps_base_listen.stdout_lines | map('split') | map(attribute=3)
+        | reject('match', '^(127\.0\.0\.1|\[::1\]):') | list | length == 0
+    fail_msg: ":{{ apps_port }} is not loopback-only: {{ apps_base_listen.stdout | default('no listener') }}"
+    quiet: true

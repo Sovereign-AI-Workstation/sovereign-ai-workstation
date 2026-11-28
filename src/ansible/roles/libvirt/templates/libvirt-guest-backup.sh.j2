@@ -1,0 +1,66 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# One complete set per persistent guest in {{ libvirt_backup_dir }}/<guest>/<timestamp>/:
+#   domain.xml   virsh dumpxml --inactive --security-info
+#   disk-<target>.<ext>  file-backed disks, copied sparse (block disks are reported, not copied)
+#   nvram.fd     OVMF variables (Secure Boot keys, boot entries)
+#   swtpm.tar    vTPM state; BitLocker's key is sealed to it
+#   SHA256SUMS
+# Only while the guest is shut off; a set is discarded if the guest leaves
+# "shut off" during the copy. Exit 1 if any set failed. Restore: see
+# Automation/libvirt-change-record.md "Guest backup and restore".
+set -euo pipefail
+umask 077
+URI={{ libvirt_uri }}
+DEST={{ libvirt_backup_dir }}
+KEEP={{ libvirt_backup_keep }}
+SWTPM=/var/lib/libvirt/swtpm
+v() { virsh -q -c "$URI" "$@"; }
+
+mountpoint -q /var/backups || { echo "[ERROR] /var/backups is not mounted; refusing to write to the root fs" >&2; exit 1; }
+install -d -m 0700 "$DEST"
+rc=0
+
+mapfile -t guests < <(v list --all --persistent --name | grep .)
+[ "${#guests[@]}" -gt 0 ] || { echo "[INFO] no persistent guests"; exit 0; }
+
+for g in "${guests[@]}"; do
+    state=$(v domstate "$g")
+    if [ "$state" != "shut off" ]; then
+        echo "[SKIP] $g is '$state'; a consistent set needs it shut off"
+        continue
+    fi
+    uuid=$(v domuuid "$g")
+    ts=$(date +%Y%m%dT%H%M%S)
+    install -d -m 0700 "$DEST/$g"
+    rm -rf -- "$DEST/$g"/.partial-*
+    work="$DEST/$g/.partial-$ts"
+    install -d -m 0700 "$work"
+
+    v dumpxml --inactive --security-info "$g" > "$work/domain.xml"
+
+    while read -r type device target src; do
+        [ "$device" = disk ] || continue
+        case "$type" in
+            file)  cp --sparse=always --reflink=auto -- "$src" "$work/disk-$target.${src##*.}" ;;
+            *)     echo "[WARN] $g: $target is a $type disk ($src); not copied" ;;
+        esac
+    done < <(v domblklist "$g" --details)
+
+    nvram=$(v dumpxml --inactive "$g" | sed -n 's|.*<nvram[^>]*>\([^<]*\)</nvram>.*|\1|p' | head -1)
+    if [ -n "$nvram" ] && [ -f "$nvram" ]; then cp -- "$nvram" "$work/nvram.fd"; fi
+    if [ -d "$SWTPM/$uuid" ]; then tar -C "$SWTPM" -cf "$work/swtpm.tar" "$uuid"; fi
+
+    (cd "$work" && sha256sum -- * > SHA256SUMS)
+
+    if [ "$(v domstate "$g")" != "shut off" ]; then
+        echo "[FAIL] $g started during the copy; set discarded" >&2
+        rm -rf -- "$work"; rc=1; continue
+    fi
+    mv -- "$work" "$DEST/$g/$ts"
+    echo "[OK] $g -> $DEST/$g/$ts ($(du -sh --apparent-size "$DEST/$g/$ts" | cut -f1) apparent, $(du -sh "$DEST/$g/$ts" | cut -f1) on disk)"
+
+    mapfile -t old < <(find "$DEST/$g" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort | head -n "-$KEEP")
+    for d in "${old[@]}"; do rm -rf -- "$d"; echo "[PRUNE] $d"; done
+done
+exit $rc

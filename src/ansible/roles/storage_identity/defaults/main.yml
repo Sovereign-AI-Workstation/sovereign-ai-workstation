@@ -1,0 +1,31 @@
+---
+# Guard. Nothing is written unless this is passed on the command line.
+confirm_apply: false
+
+# Per-volume apply switches. Pre-flight always inspects both.
+# /srv/corpora is the canary: measured 2026-09-27, nothing holds it, while
+# /srv/projects is held by ~26 processes. Applying to corpora alone is the only
+# way to learn whether ntfs3 on this kernel honours changed uid/gid/masks,
+# before betting a reboot on the volume carrying the vault.
+apply_projects: true
+apply_corpora: true
+
+# 0002/0113 -> dirs 0775, files 0664: group write, no execute bit.
+# 0022/0133 -> dirs 0755, files 0644: the state as tightened 2026-09-27.
+shared_dmask: "0002"
+shared_fmask: "0113"
+
+# H1. Left false so this role preserves the live state and changes only what it
+# claims to. True closes H1 and Risk Register §15, and breaks anything executed
+# in place under /srv/projects: a venv's bin/python, node_modules binaries,
+# DevPod workspaces. Move those to ext4 first, then flip this.
+# /srv/corpora keeps noexec unconditionally.
+projects_noexec: false
+
+# H7 (lancedb has nofail but no device timeout) and the bare `15` on backups.
+fix_fstab_defects: true
+
+storage_device_timeout: 15s
+
+# /tmp (H5, tmp_size) moved to roles/tmp_tmpfs on 2026-10-21, so one role owns
+# that fstab line and `make tmp` can apply it while this role is blocked.

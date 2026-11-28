@@ -1,0 +1,44 @@
+---
+# roles/openclaw — ADR-0001. Order matters:
+#   preflight → legacy cleanup → account → install → config → AppArmor → unit
+#   → prep (vault ACL, drift pack) → verify → automations.
+# The profile is loaded before the unit is (re)started: a unit naming a profile
+# the kernel does not have fails at exec (status=231/APPARMOR).
+# Status: UNTESTED on quantum.
+- name: Preflight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [always]
+- name: Retire the python3 main.py service
+  ansible.builtin.import_tasks: legacy.yml
+  tags: [openclaw-legacy]
+- name: Service account
+  ansible.builtin.import_tasks: account.yml
+  tags: [openclaw-install]
+- name: Install Node and OpenClaw
+  ansible.builtin.import_tasks: install.yml
+  tags: [openclaw-install]
+- name: Configuration, token, workspace
+  ansible.builtin.import_tasks: config.yml
+  when: not (openclaw_account_pending | default(false) | bool)
+  tags: [openclaw-config]
+- name: AppArmor
+  ansible.builtin.import_tasks: apparmor.yml
+  when: not (openclaw_account_pending | default(false) | bool)
+  tags: [openclaw-apparmor]
+- name: Unit
+  ansible.builtin.import_tasks: service.yml
+  when: not (openclaw_account_pending | default(false) | bool)
+  tags: [openclaw-service]
+- name: Night-shift preparation (vault ACL, drift pack)
+  ansible.builtin.import_tasks: prep.yml
+  when: not (openclaw_account_pending | default(false) | bool)
+  tags: [openclaw-prep]
+# always: --skip-tags on a step must not skip the evidence that it worked.
+- name: Verify
+  ansible.builtin.import_tasks: verify.yml
+  when: not (openclaw_account_pending | default(false) | bool)
+  tags: [always, openclaw-verify]
+- name: Automations
+  ansible.builtin.import_tasks: automations.yml
+  when: not (openclaw_account_pending | default(false) | bool)
+  tags: [openclaw-automations]

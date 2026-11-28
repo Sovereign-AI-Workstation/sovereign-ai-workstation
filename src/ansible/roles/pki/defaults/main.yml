@@ -1,0 +1,20 @@
+---
+# Private PKI: step-ca as a rootless Podman Quadlet for admin_user (decision
+# 2026-10-04, replacing the bare-metal design). Status: UNTESTED on quantum.
+pki_state_dir: "~{{ admin_user }}/.local/share/sovereign-pki/step"     # STEPPATH; 0700, ext4, outside the vault
+pki_password_file: "~{{ admin_user }}/.config/sovereign-stack/credentials/step-ca.password"
+pki_ca_name: Sovereign Workstation CA
+pki_dns_names: [ca.sovereign.local, localhost, 127.0.0.1]
+# The root key is created once. A second init would orphan every certificate
+# and every client trusting the old root, so the role refuses to init unless
+# this is true, and never inits when a CA already exists. make passes it to the
+# guarded perimeter step.
+pki_allow_init: false
+# Where the public root is published on the host. /etc/step-ca/certs is the
+# path the Caddyfile, verify-caddy-mtls and the docs already use.
+pki_root_host_path: /etc/step-ca/certs/root_ca.crt
+pki_root_trust_path: /usr/local/share/ca-certificates/sovereign-root-ca.crt
+# The bundle update-ca-certificates writes. OpenSSL, curl, Python (Ansible's
+# uri), Go and Node with --use-openssl-ca read it; Firefox and Chromium use
+# NSS and do not.
+pki_system_bundle: /etc/ssl/certs/ca-certificates.crt

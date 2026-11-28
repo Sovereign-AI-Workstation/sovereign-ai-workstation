@@ -1,0 +1,79 @@
+# {{ ansible_managed }}
+# Rendered by roles/llama_moe. Do not edit on the host.
+# {{ llama_moe_model }} as "{{ llama_moe_alias }}": attention and KV on the GPU,
+# all MoE experts ({{ llama_moe_ncmoe }} of {{ llama_moe_layers }} layers) in RAM.
+[Unit]
+Description=llama-server: {{ llama_moe_alias }} (MoE experts in RAM) on 127.0.0.1:{{ ports.llama_moe }}
+RequiresMountsFor={{ ollama_models_dir }}
+# The GPU instance's chat model claims its VRAM first, every time: restarting
+# Ollama restarts this unit too (PartOf), and the ordering makes it start only
+# after the preload has the chat model resident. Without it, an Ollama restart
+# (`make inference`) would reload the chat model into ~3.5 GiB less VRAM and
+# spill layers to the CPU (H14 pattern).
+After=ollama.service ollama-preload.service
+PartOf=ollama.service
+
+[Service]
+Type=simple
+# Ollama's bundled runtime, exactly as Ollama sets it for its own runner
+# (read from the live runner's environment, 2026-10-16).
+Environment="GGML_BACKEND_PATH={{ llama_moe_backend_dir }}/libggml-hip.so"
+Environment="LD_LIBRARY_PATH={{ llama_moe_ollama_lib }}:{{ llama_moe_backend_dir }}"
+Environment="ROCR_VISIBLE_DEVICES=0"
+{% if llama_moe_hw_queues | string | length > 0 %}
+# One HW queue: with two ROCm processes on the GPU (Ollama's runner and this
+# one) the default queue count kept the GPU at 100 % busy / ~190 W while idle
+# (measured 2026-10-16). Measure decode speed after changing this.
+Environment="GPU_MAX_HW_QUEUES={{ llama_moe_hw_queues }}"
+{% endif %}
+# comgr caches compiled kernels under $HOME/.cache/comgr.
+Environment="HOME={{ llama_moe_state_dir }}"
+ExecStart={{ llama_moe_ollama_lib }}/llama-server \
+  --model {{ llama_moe_blob }} \
+  --alias {{ llama_moe_alias }} \
+  --host 127.0.0.1 --port {{ ports.llama_moe }} \
+  --no-webui --offline \
+  --ctx-size {{ llama_moe_ctx }} --parallel 1 \
+  --n-gpu-layers 999 --n-cpu-moe {{ llama_moe_ncmoe }} \
+  --flash-attn on --cache-type-k {{ llama_moe_kv_type }} --cache-type-v {{ llama_moe_kv_type }} \
+  --threads {{ llama_moe_threads }} \
+  {% if llama_moe_chat_template | length > 0 %}--chat-template {{ llama_moe_chat_template }}{% else %}--jinja{% endif %}
+
+AppArmorProfile={{ llama_moe_apparmor_profile }}
+
+# --- GPU: the two device classes ROCm needs, nothing else (H14: char-drm,
+# not /dev/dri).
+DeviceAllow=/dev/kfd rw
+DeviceAllow=char-drm rw
+DynamicUser=yes
+SupplementaryGroups=render video
+StateDirectory={{ llama_moe_state_dir | basename }}
+
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths={{ ollama_models_dir }}
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+
+# --- Loopback only, both directions.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+# --- RAM holds the experts (~17 GiB RSS measured); yields CPU under contention.
+MemoryMax={{ llama_moe_memory_max }}
+CPUWeight={{ llama_moe_cpu_weight }}
+
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

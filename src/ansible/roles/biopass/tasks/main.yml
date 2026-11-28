@@ -1,0 +1,49 @@
+---
+- name: Pre-flight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [preflight]
+
+- name: Install
+  when: biopass_state == 'present'
+  block:
+    - name: Retire any pam-auth-update activation and divert the profile
+      ansible.builtin.import_tasks: divert.yml
+      tags: [install, pam]
+
+    - name: Models, checksummed, before the package can fetch its own
+      ansible.builtin.import_tasks: models.yml
+      tags: [install, models]
+
+    - name: Package
+      ansible.builtin.import_tasks: install.yml
+      tags: [install]
+
+    - name: Library isolation
+      ansible.builtin.import_tasks: runpath.yml
+      tags: [install, runpath]
+
+    - name: IR emitter tool
+      ansible.builtin.import_tasks: ir_emitter.yml
+      when: biopass_ir_emitter | bool
+      tags: [install, ir]
+
+    - name: PAM services
+      ansible.builtin.import_tasks: pam.yml
+      tags: [pam]
+
+    - name: Polkit drop-in
+      ansible.builtin.import_tasks: polkit.yml
+      tags: [pam, polkit]
+
+    - name: Verify
+      ansible.builtin.import_tasks: verify.yml
+      tags: [verify]
+
+- name: Remove
+  ansible.builtin.import_tasks: absent.yml
+  when: biopass_state == 'absent'
+  tags: [absent]
+
+- name: Report
+  ansible.builtin.import_tasks: report.yml
+  tags: [report]

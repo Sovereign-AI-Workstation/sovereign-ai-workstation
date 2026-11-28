@@ -1,0 +1,96 @@
+# {{ ansible_managed }}
+# OpenClaw gateway — ADR-0001 (Architecture/ADR-0001 - OpenClaw Operating Envelope).
+# Status: UNTESTED on quantum. The gateway, config and tool policy were tested in
+# Claude's sandbox without systemd; nothing below this line has run under systemd.
+[Unit]
+Description=OpenClaw gateway (local-only vault clerk, ADR-0001)
+Documentation=https://docs.openclaw.ai/gateway
+After=ollama.service
+Wants=ollama.service
+# The vault is read through a bind mount; without the volume the agent would
+# read an empty directory on the root disk and report on nothing.
+RequiresMountsFor={{ openclaw_vault_source }} {{ openclaw_home }}
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User={{ openclaw_user }}
+Group={{ openclaw_group }}
+WorkingDirectory={{ openclaw_home }}
+UMask=0027
+
+# --- Environment: paths and off-switches only. No secret is set here (Invariant 4).
+Environment=HOME={{ openclaw_home }}
+Environment=PATH={{ openclaw_prefix }}/node/bin:/usr/bin:/bin
+Environment=OPENCLAW_STATE_DIR={{ openclaw_state_dir }}
+Environment=OPENCLAW_CONFIG_PATH={{ openclaw_config_path }}
+Environment=OPENCLAW_CONFIG_READONLY=1
+Environment=OPENCLAW_OFFLINE=1
+Environment=OPENCLAW_NO_AUTO_UPDATE=1
+Environment=DO_NOT_TRACK=1
+# systemd owns the lifecycle; doctor must not install a competing user unit.
+Environment=OPENCLAW_SERVICE_REPAIR_POLICY=external
+Environment=NODE_ENV=production
+
+# --- The gateway token (A9): {{ openclaw_credential_file }}, owned by {{ openclaw_user }}, 0400,
+# read by OpenClaw's file secret provider. Not LoadCredential=: systemd's
+# credential files are root-owned and the provider refuses them.
+
+# A config edited by hand that OpenClaw cannot parse stops here, not halfway up.
+ExecStartPre={{ openclaw_node_bin }} {{ openclaw_entry }} config validate
+ExecStart={{ openclaw_node_bin }} {{ openclaw_entry }} gateway --port {{ openclaw_port }}
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=78
+SuccessExitStatus=0 143
+TimeoutStartSec=180
+# OpenClaw cannot read the unit's stop timeout from inside the sandbox
+# (systemctl show -> EPERM) and plans a 90 s shutdown budget; give it that.
+TimeoutStopSec=100
+KillMode=mixed
+
+# --- Egress (A3): closed in the kernel (cgroup BPF), whatever the config says.
+# 127.0.0.53 (resolved) is deliberately outside the allow list: no DNS.
+IPAddressDeny=any
+IPAddressAllow={{ openclaw_ip_allow | join(' ') }}
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# --- Filesystem (A7, A12)
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths={{ openclaw_home }}
+BindReadOnlyPaths={{ openclaw_vault_source }}:{{ openclaw_vault_mount }}
+InaccessiblePaths={{ openclaw_inaccessible_paths | join(' ') }}
+
+# --- Process confinement (A12)
+AppArmorProfile={{ openclaw_apparmor_profile }}
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# MemoryDenyWriteExecute is deliberately absent: V8's JIT needs W+X pages.
+
+# --- Resources (A13)
+MemoryHigh={{ openclaw_memory_high }}
+MemoryMax={{ openclaw_memory_max }}
+TasksMax=512
+OOMScoreAdjust={{ openclaw_oom_score_adjust }}
+
+[Install]
+WantedBy=multi-user.target

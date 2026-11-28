@@ -1,0 +1,32 @@
+---
+# Convergence for quantum. Run: sudo -v && ansible-playbook site.yml
+#
+# GUARDED PLAYBOOKS ARE NOT IMPORTED HERE. Anything that edits fstab, the
+# bootloader, the initramfs, udev, or restarts a boundary service runs
+# deliberately and on its own:
+#
+#   playbooks/storage.yml    fstab, mount options, service identity
+#   playbooks/tmp.yml        fstab /tmp row, live tmpfs resize
+#   playbooks/boundary.yml   Caddy, the container stack, the gateway, llm-hasher
+#   playbooks/boot.yml       Plymouth, GRUB, initramfs
+#   playbooks/bluetooth.yml  udev, btusb, initramfs
+#   playbooks/openlinkhub.yml  udev, OpenRGB handover, linger
+#   playbooks/rocm.yml       ROCm install/upgrade (quick-start), enforce-mode AppArmor
+#   playbooks/tetragon.yml   root eBPF agent, in-kernel Sigkill policy
+#   playbooks/biopass.yml    SUPERSEDED by howdy.yml; rollback only (-e biopass_state=absent)
+#   playbooks/howdy.yml      /etc/pam.d (IR face unlock, screen locker only)
+#   playbooks/webusb.yml     udev: uaccess on hidraw + raw USB (Chrome WebHID/WebUSB)
+#
+# playbooks/inference.yml IS imported: Ollama's profile is enforced, and the
+# role's smoke test fails the run, closed, if Ollama cannot serve under it.
+- name: Base platform
+  import_playbook: playbooks/base.yml
+
+- name: Local inference
+  import_playbook: playbooks/inference.yml
+
+- name: Agents and host automation
+  import_playbook: playbooks/agents.yml
+
+- name: Boot orchestration
+  import_playbook: playbooks/init.yml

@@ -1,0 +1,370 @@
+---
+# Boundary stack as Quadlets. GUARDED in make: an apply restarts boundary
+# services. Status: UNTESTED on quantum.
+
+- name: Let the admin user's services run without a login session
+  ansible.builtin.command:
+    argv: [loginctl, enable-linger, "{{ admin_user }}"]
+    creates: "/var/lib/systemd/linger/{{ admin_user }}"
+
+- name: Create the Quadlet, unit and configuration directories
+  become: false
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ boundary_quadlet_dir }}"
+    - "{{ boundary_user_unit_dir }}"
+    - "{{ boundary_config_dir }}"
+    - "{{ boundary_credentials_dir }}"
+
+# --- First run on a host with no boundary state (2026-10-20, reinstall) -------
+# Nothing was harvested, so both are created here, once, and never overwritten.
+# A new master key on an existing Databunker volume would orphan its records,
+# hence `creates:` rather than a regenerate-if-different.
+- name: Generate the Databunker master key once
+  # 24 random bytes as 48 hex characters, the format Databunker generates itself.
+  # Written straight to a 0400 file by the admin user; never printed, never in
+  # the journal (the image's own first-start path logs a generated key).
+  become: false
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail && umask 077 &&
+      printf 'DATABUNKER_MASTERKEY=%s\n' "$(openssl rand -hex 24)"
+      > "{{ boundary_databunker_key_file | expanduser }}" &&
+      chmod 0400 "{{ boundary_databunker_key_file | expanduser }}"
+    executable: /bin/bash
+    creates: "{{ boundary_databunker_key_file | expanduser }}"
+  no_log: true
+  register: boundary_dbkey
+
+- name: Seed the env file once (non-secret compose variables)
+  become: false
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ boundary_env_file | expanduser }}"
+    mode: "0600"
+    force: false
+  register: boundary_env_seed
+
+- name: Check the env file, the Databunker key and the upstream key
+  # Existence only: none of them is read (invariants 4 and 8).
+  become: false
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop:
+    - "{{ boundary_env_file }}"
+    - "{{ boundary_databunker_key_file }}"
+    - "{{ boundary_credentials_dir }}/anthropic.key"
+  register: boundary_secrets
+
+- name: Require all three (fail closed)
+  # In a dry run, a file the two tasks above would create counts as present.
+  ansible.builtin.assert:
+    that: _missing | length == 0
+    fail_msg: >-
+      Missing: {{ _missing | join(', ') }}. bin/prereqs creates anthropic.key at
+      its hidden prompt; this role seeds the other two on a real run.
+    quiet: true
+  vars:
+    _planned: >-
+      {{ ([boundary_env_file] if (ansible_check_mode and boundary_env_seed is changed) else [])
+         + ([boundary_databunker_key_file] if (ansible_check_mode and boundary_dbkey is changed) else []) }}
+    _missing: >-
+      {{ boundary_secrets.results | rejectattr('stat.exists') | map(attribute='item')
+         | reject('in', _planned) | list }}
+
+- name: Install the MCP manifest outside the vault
+  become: false
+  ansible.builtin.copy:
+    src: "{{ sovereign_src_root }}/sovereign-ai-gateway/examples/mcp.json"
+    dest: "{{ boundary_config_dir }}/mcp.json"
+    mode: "0644"
+  register: boundary_mcp
+
+# --- Volumes: carry the compose ones over, never silently start empty -------
+- name: List existing volumes
+  become: false
+  ansible.builtin.command:
+    argv: [podman, volume, ls, --format, "{{ '{{' }}.Name{{ '}}' }}"]
+  register: boundary_volume_list
+  changed_when: false
+  check_mode: false
+
+- name: Refuse if a secret volume exists under an unexpected name
+  # A vault-data volume under another name means the hasher keys live there;
+  # starting on a fresh volume would orphan every mapping without saying so.
+  ansible.builtin.assert:
+    that: >-
+      boundary_volume_list.stdout_lines | select('search', item.match)
+      | reject('equalto', item.name) | list | length == 0
+    fail_msg: >-
+      Found {{ boundary_volume_list.stdout_lines | select('search', item.match) | list }}
+      but expected {{ item.name }}. Set boundary_volumes[].name to the volume that
+      holds the data; do not let this role create a new one.
+    quiet: true
+  loop: "{{ boundary_volumes }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# --- Local images ------------------------------------------------------------
+- name: Hash each build context
+  become: false
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail &&
+      cd "{{ sovereign_src_root }}/{{ item.context }}" &&
+      find . \( {% for p in boundary_hash_prune %}-name {{ p }}{{ ' -o ' if not loop.last }}{% endfor %} \) -prune
+      -o -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+    executable: /bin/bash
+  loop: "{{ boundary_builds }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: boundary_src_hash
+  changed_when: false
+  check_mode: false
+
+- name: Read the source hash each image was built from
+  become: false
+  ansible.builtin.command:
+    argv: [podman, image, inspect, --format, "{{ '{{' }}index .Labels \"sovereign.src-sha256\"{{ '}}' }}", "{{ item.image }}"]
+  loop: "{{ boundary_builds }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: boundary_img_hash
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Work out which images need a build (coupled images rebuild together)
+  vars:
+    _stale: >-
+      {% set out = [] %}
+      {% for b, h, i in boundary_builds | zip(boundary_src_hash.results, boundary_img_hash.results) %}
+      {% if i.rc != 0 or i.stdout != h.stdout %}{% set _ = out.append(b.name) %}{% endif %}
+      {% endfor %}{{ out | to_json }}
+    _coupled: "{{ boundary_builds | selectattr('coupled') | map(attribute='name') | list }}"
+  ansible.builtin.set_fact:
+    boundary_hashes: "{{ dict(boundary_builds | map(attribute='name') | zip(boundary_src_hash.results | map(attribute='stdout'))) }}"
+    boundary_to_build: >-
+      {{ ((_stale | from_json) + (_coupled if (_stale | from_json | intersect(_coupled)) else [])) | unique | list }}
+
+- name: Report the builds
+  ansible.builtin.debug:
+    msg: "Images to build: {{ boundary_to_build | join(', ') if boundary_to_build else 'none' }}"
+  changed_when: boundary_to_build | length > 0
+
+- name: Build the local images
+  become: false
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "{{ boundary_build_timeout }}"
+      - podman
+      - build
+      - --label
+      - "sovereign.src-sha256={{ boundary_hashes[item.name] }}"
+      - --build-arg
+      - VERSION=1.0.0
+      - -t
+      - "{{ item.image }}"
+      - -f
+      - Dockerfile
+      - .
+    chdir: "{{ sovereign_src_root }}/{{ item.context }}"
+  loop: "{{ boundary_builds | selectattr('name', 'in', boundary_to_build) | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: boundary_build
+  changed_when: true
+  when: not ansible_check_mode
+
+# --- Units ---------------------------------------------------------------------
+- name: Note which Quadlets existed before this run
+  become: false
+  ansible.builtin.stat:
+    path: "{{ boundary_quadlet_dir }}/{{ item.unit }}.container"
+    get_checksum: false
+  loop: "{{ boundary_services }}"
+  loop_control:
+    label: "{{ item.unit }}"
+  register: boundary_existing
+
+- name: Deploy the network Quadlets
+  become: false
+  ansible.builtin.template:
+    src: "quadlets/{{ item }}.network.j2"
+    dest: "{{ boundary_quadlet_dir }}/{{ item }}.network"
+    mode: "0644"
+  loop: [sovereign-sandbox, sovereign-tools]
+  register: boundary_net
+
+- name: Deploy the volume Quadlets
+  become: false
+  ansible.builtin.template:
+    src: quadlets/volume.j2
+    dest: "{{ boundary_quadlet_dir }}/{{ v.file }}.volume"
+    mode: "0644"
+  loop: "{{ boundary_volumes }}"
+  loop_control:
+    loop_var: v
+    label: "{{ v.name }}"
+  register: boundary_vol
+
+- name: Deploy the container Quadlets
+  become: false
+  ansible.builtin.template:
+    src: "quadlets/{{ item.unit }}.container.j2"
+    dest: "{{ boundary_quadlet_dir }}/{{ item.unit }}.container"
+    mode: "0644"
+  loop: "{{ boundary_services }}"
+  loop_control:
+    label: "{{ item.unit }}"
+  register: boundary_quadlets
+
+- name: Deploy the boundary target
+  become: false
+  ansible.builtin.template:
+    src: sovereign-boundary.target.j2
+    dest: "{{ boundary_user_unit_dir }}/{{ boundary_target }}"
+    mode: "0644"
+  register: boundary_target_file
+
+- name: Reload the user manager
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    daemon_reload: true
+  when: >-
+    boundary_net.changed or boundary_vol.changed or boundary_quadlets.changed
+    or boundary_target_file.changed
+
+- name: Enable the target and the API socket the gateway needs
+  become: false
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    scope: user
+    enabled: true
+  loop: ["{{ boundary_target }}", podman.socket]
+  when: not ansible_check_mode or not boundary_target_file.changed
+
+- name: Work out which services need a restart
+  vars:
+    _rebuilt: >-
+      {{ {'llm-hasher': 'sovereign-llm-hasher', 'gateway': 'sovereign-gateway'}
+         | dict2items | selectattr('key', 'in', boundary_to_build) | map(attribute='value') | list }}
+  ansible.builtin.set_fact:
+    boundary_restart: >-
+      {{ ((boundary_quadlets.results | selectattr('changed') | map(attribute='item.unit') | list)
+         + _rebuilt
+         + (['sovereign-gateway'] if boundary_mcp.changed else [])) | unique }}
+
+- name: Find containers podman-compose left behind
+  # Quadlet starts with --replace, but podman refuses to replace a container
+  # another one depends on (compose depends_on becomes --requires). Live
+  # 2026-10-05: the analyzer failed to start while the old compose llm-hasher,
+  # which required it, still existed. Stopped or running, they are replaced
+  # by units below; their volumes are untouched.
+  become: false
+  ansible.builtin.command:
+    argv: [podman, ps, -a, --filter, label=io.podman.compose.project=sovereign, --format, "{{ '{{' }}.Names{{ '}}' }}"]
+  register: boundary_compose_left
+  changed_when: false
+  check_mode: false
+
+- name: Remove the compose containers (not their volumes)
+  become: false
+  ansible.builtin.command:
+    argv: "{{ ['podman', 'rm', '--force', '--depend'] + boundary_compose_left.stdout_lines }}"
+  changed_when: true
+  when: boundary_compose_left.stdout_lines | length > 0 and not ansible_check_mode
+
+# 2026-10-21 20:04: /run/user/<uid>/podman/podman.sock was gone when the
+# gateway restarted after the image build (cause not established), so its
+# bind mount failed (statfs, exit 125) and the unit hit its start limit;
+# restarting podman.socket recreated it. Check the file, not the unit state.
+- name: Check the Podman API socket file the gateway bind-mounts
+  become: false
+  ansible.builtin.stat:
+    path: "/run/user/{{ admin_uid }}/podman/podman.sock"
+    get_checksum: false
+  register: boundary_podman_sock
+  check_mode: false
+
+- name: Restart podman.socket when its socket file is missing
+  become: false
+  ansible.builtin.systemd_service:
+    name: podman.socket
+    scope: user
+    state: restarted
+  when: not boundary_podman_sock.stat.exists
+
+- name: Require the socket file (fail closed)
+  become: false
+  ansible.builtin.stat:
+    path: "/run/user/{{ admin_uid }}/podman/podman.sock"
+    get_checksum: false
+  register: boundary_podman_sock_after
+  failed_when: not boundary_podman_sock_after.stat.exists
+  when: not ansible_check_mode
+
+- name: Clear a start-limit failure left by a missing socket
+  # A unit that hit StartLimitBurst refuses `start` until reset.
+  become: false
+  ansible.builtin.command:
+    argv: [systemctl, --user, reset-failed, sovereign-gateway.service]
+  when: not boundary_podman_sock.stat.exists and not ansible_check_mode
+  changed_when: true
+  failed_when: false
+
+- name: Start the boundary services in order
+  # In a dry run this still reports a stopped service as a change, so make
+  # cannot call a stack that is down "converged" (2026-10-05). Units that do
+  # not exist yet are skipped in a dry run: their Quadlet was not written.
+  become: false
+  ansible.builtin.systemd_service:
+    name: "{{ item.0.unit }}.service"
+    scope: user
+    state: "{{ 'restarted' if item.0.unit in boundary_restart else 'started' }}"
+  loop: "{{ boundary_services | zip(boundary_existing.results) | list }}"
+  loop_control:
+    label: "{{ item.0.unit }}"
+  when: not ansible_check_mode or item.1.stat.exists
+
+- name: Wait for each service to answer
+  # The hasher and gateway answer 503 until Presidio is ready (D8): any answer
+  # counts here, readiness is reported below.
+  ansible.builtin.uri:
+    url: "{{ item.ready }}"
+    status_code: [200, 503]
+    use_proxy: false
+  register: boundary_ready
+  retries: 60
+  delay: 5
+  until: boundary_ready.status in [200, 503]
+  loop: "{{ boundary_services | selectattr('ready') | list }}"
+  loop_control:
+    label: "{{ item.unit }}"
+  when: not ansible_check_mode
+
+- name: Report services that are up but not ready
+  ansible.builtin.debug:
+    msg: "{{ boundary_ready.results | selectattr('status', 'defined') | rejectattr('status', 'equalto', 200) | map(attribute='item.unit') | list }}"
+  when: not ansible_check_mode
+
+- name: Assert every published port is loopback-only (invariant 3)
+  ansible.builtin.include_tasks: "{{ role_path }}/../apps_base/tasks/assert_loopback.yml"
+  vars:
+    apps_port: "{{ item.port }}"
+  loop: "{{ boundary_services | selectattr('port') | list }}"
+  loop_control:
+    label: "{{ item.unit }}"
+  when: not ansible_check_mode
+
+# --- Structurizr MCP (2026-10-21) ---------------------------------------------
+- name: Verify the Structurizr MCP server and its network
+  ansible.builtin.include_tasks: verify_tools.yml
+  when: not ansible_check_mode
+  tags: [boundary-verify-tools]

@@ -1,0 +1,107 @@
+---
+# /etc/default/ollama is the operator-editable configuration. force: false keeps
+# host edits across `make`; the assertion below catches the two values other
+# components depend on drifting away from host_vars.
+- name: Install the start-up validation and preload scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/usr/local/libexec/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [ollama-env-check, ollama-preload, ollama-warm]
+  notify: Reload systemd
+
+- name: Deploy {{ ollama_defaults_file }} (first deploy only)
+  ansible.builtin.template:
+    src: ollama.default.j2
+    dest: "{{ ollama_defaults_file }}"
+    owner: root
+    group: root
+    mode: "0644"       # no secrets belong here (Invariant 4)
+    force: false
+  register: ollama_defaults_deploy
+  notify: Restart Ollama
+
+# The defaults file is the operator's after first deploy, so a changed default
+# model in host_vars would never reach it. These three keys follow host_vars;
+# everything else in the file is left alone.
+- name: Keep the default-model keys in {{ ollama_defaults_file }} in step with host_vars
+  ansible.builtin.lineinfile:
+    path: "{{ ollama_defaults_file }}"
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+    insertafter: "{{ item.after | default(omit) }}"
+    validate: "/bin/bash -n %s"
+  loop:
+    - {regexp: '^OLLAMA_PRELOAD_MODEL=',   line: "OLLAMA_PRELOAD_MODEL={{ ollama_preload_model }}"}
+    - {regexp: '^OLLAMA_PRELOAD_NUM_CTX=', line: "OLLAMA_PRELOAD_NUM_CTX={{ ollama_preload_num_ctx }}"}
+    - {regexp: '^#?OLLAMA_CONTEXT_LENGTH=', line: "OLLAMA_CONTEXT_LENGTH={{ ollama_context_length }}", after: '^# Unset = Ollama'}
+    # 2026-10-16: these two follow host_vars too. KEEP_ALIVE was commented out
+    # on the host, which let the first app request unpin the preloaded model;
+    # MAX_LOADED_MODELS drops to 2 once embeddings and autocomplete move to
+    # ollama-cpu (roles/ollama_cpu).
+    - {regexp: '^#?OLLAMA_KEEP_ALIVE=', line: "OLLAMA_KEEP_ALIVE={{ ollama_env.OLLAMA_KEEP_ALIVE }}"}
+    - {regexp: '^OLLAMA_MAX_LOADED_MODELS=', line: "OLLAMA_MAX_LOADED_MODELS={{ ollama_env.OLLAMA_MAX_LOADED_MODELS }}"}
+  loop_control:
+    label: "{{ item.line }}"
+  # Check mode on a fresh host: the template above was only planned, so there
+  # is no file to edit. A real run creates it first, then sets these keys.
+  when:
+    - ollama_context_length | string | length > 0 or not item.line.startswith('OLLAMA_CONTEXT_LENGTH')
+    - not (ansible_check_mode and ollama_defaults_deploy is changed)
+  notify: Restart Ollama
+
+- name: Read the deployed defaults file
+  ansible.builtin.slurp:
+    src: "{{ ollama_defaults_file }}"
+  register: ollama_defaults_raw
+  when: not ansible_check_mode
+
+- name: Assert the defaults file still agrees with host_vars
+  ansible.builtin.assert:
+    that:
+      - ollama_defaults_text is search('^OLLAMA_HOST=(127\.0\.0\.1|\[::1\]):' ~ ports.ollama ~ '\s*$', multiline=True)
+      - ollama_defaults_text is search('^OLLAMA_MODELS=' ~ (ollama_models_dir | regex_escape) ~ '\s*$', multiline=True)
+    fail_msg: >-
+      {{ ollama_defaults_file }} disagrees with host_vars: OLLAMA_HOST must be
+      loopback on port {{ ports.ollama }} and OLLAMA_MODELS must be
+      {{ ollama_models_dir }}. Caddy, the gateway, the apps and the verify
+      scripts all assume ports.ollama. Change both together (coupled change)
+      or fix the file.
+    quiet: true
+  vars:
+    ollama_defaults_text: "{{ ollama_defaults_raw.content | b64decode }}"
+  when: not ansible_check_mode
+
+- name: Deploy the Ollama units
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "/etc/systemd/system/{{ item.dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - {src: ollama-env-check.service.j2, dest: ollama-env-check.service}
+    - {src: ollama.service.j2,           dest: ollama.service}
+    - {src: ollama-preload.service.j2,   dest: ollama-preload.service}
+    - {src: ollama-warm.service.j2,      dest: ollama-warm.service}
+  loop_control:
+    label: "{{ item.dest }}"
+  notify: [Reload systemd, Restart Ollama]
+
+- name: Enable Ollama and its preload
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    daemon_reload: true
+  loop: [ollama, ollama-preload, ollama-warm]
+  # --check does not write the new unit files, so systemd cannot find
+  # ollama-preload yet. A real run writes them first.
+  ignore_errors: "{{ ansible_check_mode }}"
+
+- name: Assert the warm set never names a cloud model
+  ansible.builtin.assert:
+    that: ollama_warm_models | select('match', '^(' ~ (ollama_forbidden_name_prefixes | join('|')) ~ ')') | list | length == 0
+    fail_msg: ollama_warm_models contains a claude-* name.
+    quiet: true

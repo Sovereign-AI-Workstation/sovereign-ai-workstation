@@ -1,0 +1,251 @@
+---
+# Local speech (STT + TTS) for the apps. Two phases, as in roles/lemonade:
+#   warm-up  a throwaway container WITH egress downloads the two models into
+#            speech_root/hub and runs the round trip once; runs only when the
+#            marker for (stt model, tts model) is missing. The image digest is
+#            deliberately not in the marker: an image update must not open
+#            egress. If a new image needs more assets, the offline smoke test
+#            fails closed; then run with -e speech_force_warmup=true.
+#   service  the Quadlet on an Internal=true network, HF_HUB_OFFLINE=1.
+#            Verified: loopback-only, no egress route, no API key in env,
+#            both models listed, TTS -> STT round trip offline.
+# Status: UNTESTED on quantum.
+
+- name: Assert the image is pinned and the port is assigned
+  ansible.builtin.assert:
+    that:
+      - speech_image_digest is match('^sha256:[0-9a-f]{64}$')
+      - ports.speech is defined
+      - speech_stt_model | length > 0
+      - speech_tts_model | length > 0
+    fail_msg: "speech_image_digest, ports.speech, speech_stt_model or speech_tts_model missing in host_vars"
+    quiet: true
+
+- name: Check that the model store's filesystem is mounted
+  # /srv/datalake is an optional mount (workstation-init); never write models
+  # into an empty mountpoint on the root disk.
+  ansible.builtin.command:
+    argv: [findmnt, -n, -o, FSTYPE, --target, "{{ speech_root | dirname }}"]
+  register: speech_fs
+  changed_when: false
+  check_mode: false
+
+- name: Assert it is the datalake ext4 volume, not /
+  ansible.builtin.assert:
+    that: speech_fs.stdout | trim == 'ext4'
+    fail_msg: "{{ speech_root | dirname }} is {{ speech_fs.stdout | trim | default('not mounted') }}, expected ext4"
+    quiet: true
+
+- name: Let the admin user's Quadlets run without a login session
+  ansible.builtin.command:
+    argv: [loginctl, enable-linger, "{{ admin_user }}"]
+    creates: "/var/lib/systemd/linger/{{ admin_user }}"
+
+- name: Create the speech directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+  loop:
+    - "{{ speech_root }}"
+    - "{{ speech_root }}/hub"
+
+- name: Create the Quadlet directory
+  become: false
+  ansible.builtin.file:
+    path: ~/.config/containers/systemd
+    state: directory
+    mode: "0700"
+
+- name: Check whether the pinned image is present
+  become: false
+  ansible.builtin.command:
+    argv: [podman, image, exists, "{{ speech_image | regex_replace(':[^:/]+$', '') }}@{{ speech_image_digest }}"]
+  register: speech_image_present
+  changed_when: false
+  failed_when: speech_image_present.rc not in [0, 1]
+  check_mode: false
+
+- name: Pull the pinned image
+  become: false
+  ansible.builtin.command:
+    argv: [podman, pull, -q, "{{ speech_image | regex_replace(':[^:/]+$', '') }}@{{ speech_image_digest }}"]
+  when: speech_image_present.rc == 1
+  changed_when: true
+
+- name: Check the warm-up marker
+  ansible.builtin.stat:
+    path: "{{ speech_root }}/.warm-{{ ((speech_stt_model ~ '|' ~ speech_tts_model) | hash('sha1'))[:12] }}"
+  register: speech_warm
+
+- name: Report the warm-up (a change, so a dry run does not call this converged)
+  ansible.builtin.debug:
+    msg: "Warm-up pending: downloads {{ speech_stt_model }} and {{ speech_tts_model }} (egress to Hugging Face, once)"
+  when: not speech_warm.stat.exists or speech_force_warmup | default(false) | bool
+  changed_when: true
+
+- name: Warm up (with egress) — download the models
+  when:
+    - not speech_warm.stat.exists or speech_force_warmup | default(false) | bool
+    - not ansible_check_mode
+  become: false
+  vars:
+    _base: "http://127.0.0.1:{{ ports.speech }}"
+  block:
+    - name: Stop the service while the warm-up holds the port
+      ansible.builtin.systemd_service:
+        name: speech.service
+        scope: user
+        state: stopped
+      failed_when: false
+
+    - name: Start the warm-up container (default network, egress allowed)
+      ansible.builtin.command:
+        argv:
+          - podman
+          - run
+          - -d
+          - --rm
+          - --name=speech-warmup
+          - --userns=keep-id:uid=1000,gid=1000
+          - --security-opt=no-new-privileges
+          - "--publish=127.0.0.1:{{ ports.speech }}:{{ speech_container_port }}"
+          - "--volume={{ speech_root }}/hub:{{ speech_hf_cache }}"
+          - --env=ENABLE_UI=false
+          - --env=WHISPER__INFERENCE_DEVICE=cpu
+          - "--env=WHISPER__COMPUTE_TYPE={{ speech_whisper_compute_type }}"
+          - "{{ speech_image | regex_replace(':[^:/]+$', '') }}@{{ speech_image_digest }}"
+      changed_when: true
+
+    - name: Wait for the warm-up server
+      ansible.builtin.uri:
+        url: "{{ _base }}/health"
+        use_proxy: false
+      register: speech_wu_health
+      retries: 60
+      delay: 5
+      until: speech_wu_health.status == 200
+
+    - name: Download the models
+      ansible.builtin.uri:
+        url: "{{ _base }}/v1/models/{{ item }}"
+        method: POST
+        timeout: "{{ speech_warmup_timeout }}"
+        use_proxy: false
+        status_code: [200, 201]
+      loop: [ "{{ speech_stt_model }}", "{{ speech_tts_model }}" ]
+
+    - name: Round trip once, which loads both models
+      ansible.builtin.include_tasks: smoke.yml
+      vars:
+        speech_smoke_base: "{{ _base }}"
+
+    - name: Record the warm-up
+      ansible.builtin.file:
+        path: "{{ speech_root }}/.warm-{{ ((speech_stt_model ~ '|' ~ speech_tts_model) | hash('sha1'))[:12] }}"
+        state: touch
+        mode: "0600"
+  rescue:
+    - name: Keep the warm-up log
+      ansible.builtin.command:
+        argv: [podman, logs, --tail, "60", speech-warmup]
+      register: speech_wu_logs
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with the warm-up log
+      ansible.builtin.fail:
+        msg: "Warm-up failed. Last log lines:\n{{ speech_wu_logs.stdout | default('') }}\n{{ speech_wu_logs.stderr | default('') }}"
+  always:
+    - name: Remove the warm-up container
+      ansible.builtin.command:
+        argv: [podman, rm, -f, -i, speech-warmup]
+      changed_when: false
+
+- name: Deploy the speech Quadlets
+  become: false
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "~/.config/containers/systemd/{{ item }}"
+    mode: "0644"
+  loop: [speech.network, speech.container]
+  notify: [Reload user systemd for speech, Restart speech]
+
+- name: Apply unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Start the speech service
+  become: false
+  ansible.builtin.systemd_service:
+    name: speech.service
+    scope: user
+    state: started
+  when: not ansible_check_mode
+
+- name: Verify
+  when: not ansible_check_mode
+  block:
+    - name: Wait for the speech service on loopback
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.speech }}/health"
+        use_proxy: false
+      register: speech_health
+      retries: 60
+      delay: 5
+      until: speech_health.status == 200
+
+    - name: Assert the published port is loopback-only (invariant 3)
+      ansible.builtin.include_tasks: "{{ role_path }}/../apps_base/tasks/assert_loopback.yml"
+      vars:
+        apps_port: "{{ ports.speech }}"
+
+    - name: Read the network and the container's attachments
+      become: false
+      ansible.builtin.command:
+        argv: "{{ item }}"
+      loop:
+        - [podman, network, inspect, "{{ speech_network }}"]
+        - [podman, container, inspect, speech]
+      register: speech_inspect
+      changed_when: false
+
+    - name: Assert no egress route and no key in the environment (invariants 1 and 4)
+      vars:
+        _net: "{{ speech_inspect.results[0].stdout | from_json | first }}"
+        _ctr: "{{ speech_inspect.results[1].stdout | from_json | first }}"
+      ansible.builtin.assert:
+        that:
+          - _net.internal | default(false) | bool
+          - _ctr.NetworkSettings.Networks.keys() | list == [speech_network]
+          - _ctr.Config.Env | select('match', '^(API_KEY|CHAT_COMPLETION_API_KEY|HF_TOKEN)=') | list | length == 0
+          - "'HF_HUB_OFFLINE=1' in _ctr.Config.Env"
+        fail_msg: >-
+          The speech service can reach out or carries a key: network internal={{ _net.internal | default('?') }},
+          networks={{ _ctr.NetworkSettings.Networks.keys() | list }}. Stop it: systemctl --user stop speech
+        quiet: true
+
+    - name: Read the installed models
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.speech }}/v1/models"
+        use_proxy: false
+      register: speech_models
+
+    - name: Assert both models are installed
+      ansible.builtin.assert:
+        that:
+          - speech_stt_model in (speech_models.json.data | map(attribute='id') | list)
+          - speech_tts_model in (speech_models.json.data | map(attribute='id') | list)
+        fail_msg: >-
+          Installed: {{ speech_models.json.data | map(attribute='id') | list }}.
+          Re-run with -e speech_force_warmup=true.
+        quiet: true
+
+    - name: Round trip, offline
+      ansible.builtin.include_tasks: smoke.yml
+      vars:
+        speech_smoke_base: "http://127.0.0.1:{{ ports.speech }}"
+
+    - name: CPU only, no GPU device or VRAM (Phase 2, 2026-10-16)
+      ansible.builtin.include_tasks: nogpu.yml

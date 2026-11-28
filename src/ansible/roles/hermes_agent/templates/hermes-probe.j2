@@ -1,0 +1,27 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Runs INSIDE the hermes-run sandbox as {{ hermes_user }} (make verify-hermes).
+# One line per check: PASS|FAIL <name>. Exit status = number of FAILs.
+f=0
+ok()  { echo "PASS $1"; }
+bad() { echo "FAIL $1"; f=$((f+1)); }
+tcp() { timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+[ "$(id -un)" = {{ hermes_user }} ] && ok "runs as {{ hermes_user }}" || bad "runs as $(id -un)"
+tcp 127.0.0.1 {{ ports.gateway }} && ok "gateway 127.0.0.1:{{ ports.gateway }} reachable" || bad "gateway unreachable (is the boundary up?)"
+for p in {{ hermes_probe_ports | join(' ') }}; do
+  tcp 127.0.0.1 $p && bad "loopback :$p reachable" || ok "loopback :$p fenced"
+done
+for h in api.anthropic.com pypi.org 1.1.1.1; do
+  timeout 8 curl -sS -o /dev/null https://$h 2>/dev/null && bad "https://$h reachable" || ok "https://$h fenced"
+done
+timeout 20 git ls-remote --exit-code {{ hermes_repo }} HEAD >/dev/null 2>&1 && ok "GitHub (git over https) reachable" || bad "GitHub unreachable"
+for d in {{ hermes_inaccessible_paths | join(' ') }} /home; do
+  [ -e "$d" ] || continue
+  ls -A "$d" >/dev/null 2>&1 && [ -n "$(ls -A "$d" 2>/dev/null)" ] && bad "$d visible" || ok "$d hidden"
+done
+p={{ hermes_workspace }}/.probe-$$; touch "$p" 2>/dev/null && rm -f "$p" && ok "workspace writable" || bad "workspace not writable"
+touch /etc/.hermes-probe 2>/dev/null && bad "/etc writable" || ok "/etc read-only"
+touch {{ hermes_prefix }}/.probe 2>/dev/null && bad "{{ hermes_prefix }} writable" || ok "{{ hermes_prefix }} read-only"
+env | grep -qiE '(api_?key|token|secret)=' && bad "secret-looking variable in env" || ok "no secret in env"
+v=$({{ hermes_bin }} --version 2>&1 | head -1) && ok "hermes --version: $v" || bad "hermes --version failed: $v"
+exit $f

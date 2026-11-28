@@ -1,0 +1,62 @@
+---
+# A2: a system account of its own. Not operator (owns the rootless Podman socket
+# and ~/.config/sovereign-stack/credentials), not 'sandbox', not in 'quantum'.
+- name: Create the openclaw group
+  ansible.builtin.group:
+    name: "{{ openclaw_group }}"
+    system: true
+
+- name: Create the openclaw user
+  ansible.builtin.user:
+    name: "{{ openclaw_user }}"
+    group: "{{ openclaw_group }}"
+    groups: ''          # no supplementary groups
+    append: false
+    system: true
+    home: "{{ openclaw_home }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+    comment: OpenClaw gateway (ADR-0001)
+
+# A dry run creates nothing, so on a first plan the account does not exist and
+# every later task that names it as owner or group would fail on the lookup.
+# Those tasks are skipped and reported instead (2026-10-15: plan-openclaw failed
+# with "Group openclaw does not exist").
+- name: Does the account exist yet
+  ansible.builtin.command:
+    argv: [getent, passwd, "{{ openclaw_user }}"]
+  register: openclaw_passwd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Note whether the rest of the plan can be evaluated
+  ansible.builtin.set_fact:
+    openclaw_account_pending: "{{ openclaw_passwd.rc != 0 }}"
+
+- name: Report the first-run plan (dry run)
+  ansible.builtin.debug:
+    msg: >-
+      First run: the group and user '{{ openclaw_user }}' would be created. Tasks that
+      name them (directories, config, token, unit, operator group membership) are not
+      evaluated in this dry run; run `make openclaw` to apply, or create the account
+      first to see their diff.
+  when: openclaw_account_pending | default(false) | bool
+
+- name: Assert the account holds no extra group
+  ansible.builtin.command:
+    argv: [id, -Gn, "{{ openclaw_user }}"]
+  register: openclaw_groups
+  changed_when: false
+  check_mode: false
+  failed_when: openclaw_groups.stdout.split() | difference([openclaw_group]) | length > 0
+  when: not (openclaw_account_pending | default(false) | bool)
+
+- name: Let the operator read the outbox
+  ansible.builtin.user:
+    name: "{{ admin_user }}"
+    groups: ["{{ openclaw_group }}"]
+    append: true
+  when:
+    - openclaw_operator_reads_outbox | bool
+    - not (openclaw_account_pending | default(false) | bool)

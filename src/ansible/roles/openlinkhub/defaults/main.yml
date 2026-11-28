@@ -1,0 +1,185 @@
+---
+# ==============================================================================
+# openlinkhub — Corsair iCUE LINK fans, pump, PSU and lighting
+# ==============================================================================
+# Upstream: https://github.com/jurkovic-nikola/OpenLinkHub  (read 2026-10-02)
+#
+# This role ADOPTS the install that was already on quantum: the upstream release
+# unpacked under /opt/OpenLinkHub, owned by a dedicated `openlinkhub` service
+# account, started by a system unit. It was installed by hand in September —
+# dpkg and apt know nothing about it — and by 2026-10-02 the binary and the web
+# assets were gone while the state files remained, so the unit was in a 203/EXEC
+# restart loop. The role restores the missing files and leaves the state alone.
+#
+# Handbook Ch 5 §5 and the OpenLinkHub block in
+# src/sovereign-workstation-setup/new_sovereign-workstation-setup.yml are
+# generated draft: they clone github.com/m-weigand/openlinkhub, which does not
+# exist, write an invented /etc/openlinkhub/openlinkhub.json schema, and install
+# MODE="0666" on every Corsair HID. That procedure WAS partially run on this host
+# — its udev rule and config directory were found on 2026-10-02 and removed.
+# See Automation/openlinkhub-install-runbook.md §1.
+# ==============================================================================
+
+openlinkhub_repo: jurkovic-nikola/OpenLinkHub
+openlinkhub_version: "0.9.1"
+openlinkhub_use_latest: false
+openlinkhub_api_base: "https://api.github.com/repos/{{ openlinkhub_repo }}/releases"
+
+# --- Where it lives -----------------------------------------------------------
+openlinkhub_prefix: /opt/OpenLinkHub
+openlinkhub_binary: "{{ openlinkhub_prefix }}/OpenLinkHub"
+openlinkhub_config_path: "{{ openlinkhub_prefix }}/config.json"
+openlinkhub_version_stamp: "{{ openlinkhub_prefix }}/.ansible-installed-version"
+
+# --- Who it runs as -----------------------------------------------------------
+# A dedicated system account, not a login user and not root. The udev rules
+# upstream ships already say OWNER="openlinkhub", so they are installed
+# unmodified — no rewrite to GROUP=, which is what a user-service install needs.
+# Nobody is added to this group: with OWNER= and MODE=0660 the group grants
+# nothing, so membership would be privilege for its own sake.
+openlinkhub_service_user: openlinkhub
+openlinkhub_service_group: openlinkhub
+# gid comes from inventory/host_vars/quantum.yml and is the LIVE value (973).
+# Renumbering orphans /opt/OpenLinkHub and the udev rule's OWNER=.
+
+openlinkhub_unit_name: OpenLinkHub.service
+openlinkhub_unit_path: "/etc/systemd/system/{{ openlinkhub_unit_name }}"
+openlinkhub_udev_rule: /etc/udev/rules.d/99-openlinkhub.rules
+openlinkhub_udev_src: "{{ openlinkhub_prefix }}/99-openlinkhub.rules"
+
+# H11. The iCUE LINK hub and the HX1200i are two cascaded USB 2.0 hubs deep as
+# of 2026-10-03, which is where port power management starts dropping devices
+# across suspend. Pins power/control=on for vendor 1b1c only — not
+# usbcore.autosuspend=-1, which would pin every USB device on the host.
+# UNTESTED: verify power/control and one suspend/resume cycle after deploying.
+openlinkhub_pin_usb_power: true
+openlinkhub_usb_power_rule: /etc/udev/rules.d/90-corsair-usb-power.rules
+
+# --- State the re-extract must not touch --------------------------------------
+# database/ holds the fan curves, pump modes, lighting and per-device profiles.
+# It is the only thing here that cannot be rebuilt from the release, and the
+# September profiles are in it. Excluded from the tar, never templated.
+#
+# Bare names, not OpenLinkHub/<name>: GNU tar's --exclude is unanchored by
+# default, so these match wherever they sit in the archive. Paired with
+# --strip-components=1 below, that makes the install independent of what the
+# tarball's top-level directory is called — the 0.9.1 asset is
+# OpenLinkHub_0.9.1_amd64.tar.gz and its inner directory name is not documented.
+openlinkhub_state_paths:
+  - config.json
+  - database
+  - dashboard.json
+  - display.json
+
+# database/ is NOT purely state. The release seeds files into it — rgb.json
+# holds the RGB effect definitions — and 0.9.1 panics at rgb.Init() without
+# them. Excluding the directory wholesale protected the September profiles and
+# simultaneously withheld those seeds, which is what caused
+#   panic: open /opt/OpenLinkHub/database/rgb.json: no such file or directory
+# So the release is unpacked a second time into a staging directory and its
+# database files are copied in with force:false — missing ones appear, existing
+# ones are never touched. The tarball also carries EMPTY directories the daemon
+# requires (database/temperatures/ among them; upstream's install.sh ships them
+# by plain cp -r and never mkdirs), so the pass lays down the directory tree
+# before the files.
+#
+# Gated on a completion stamp, not on any one file. An earlier design keyed off
+# database/rgb.json: a run that died partway had already written rgb.json, so
+# every later run skipped the whole pass and the daemon kept panicking on the
+# next thing the pass had not reached. The stamp is written last, so an
+# interrupted pass simply runs again.
+openlinkhub_database_seed_stamp: >-
+  {{ openlinkhub_prefix }}/.ansible-database-seeded-{{ openlinkhub_version }}
+# Checked after the pass as a sanity assert, not used for gating.
+openlinkhub_database_seed_marker: "{{ openlinkhub_prefix }}/database/rgb.json"
+
+# amd-smi reaches the GPU through /dev/kfd and /dev/dri, which are owned by
+# render and video. Without these the service account gets a permission error
+# and OpenLinkHub logs
+#   Unable to unmarshal JSON data for AmdSMIModel: invalid character 'P'
+# — the 'P' being the first letter of the refusal, not JSON. Chassis fans then
+# have no GPU temperature to follow.
+openlinkhub_gpu_groups: [video, render]
+
+# Rotated logs. A retention policy rather than a one-off wipe, so a later run
+# cannot delete logs you still need: the September set is weeks old and goes on
+# the first run, and nothing fresh is ever removed. stdout.log itself belongs to
+# the daemon and is left alone.
+openlinkhub_purge_rotated_logs: true
+openlinkhub_rotated_log_glob: "stdout.log.*.tar.gz"
+openlinkhub_keep_rotated_logs_days: 14
+
+# --- OpenRGB handover ---------------------------------------------------------
+# OpenRGB and OpenLinkHub open the same hidraw nodes and whichever gets there
+# first holds them. Nothing is uninstalled. Measured 2026-10-02: OpenRGB was not
+# running and had no autostart entry, so this is mostly a guard against it
+# coming back.
+openlinkhub_retire_openrgb: true
+openlinkhub_openrgb_autostart_dir: "/home/{{ admin_user }}/.config/autostart"
+openlinkhub_openrgb_parked_dir: "/home/{{ admin_user }}/.config/autostart.disabled"
+
+# Leftovers from the handbook procedure. Removed 2026-10-02; the task stays so a
+# re-run of the monolith cannot quietly reinstate them.
+openlinkhub_remove_handbook_artifacts: true
+openlinkhub_handbook_artifacts:
+  - /etc/udev/rules.d/99-corsair-icuelink.rules
+  - /usr/local/bin/openlinkhub
+  - /etc/openlinkhub
+
+# --- config.json --------------------------------------------------------------
+# Daemon settings only. Fan curves, pump modes and lighting live in database/
+# and are built in the WebUI; there is no file here to declare them in, and the
+# handbook's fan_profiles[] schema never existed.
+openlinkhub_manage_config: true
+
+# Transcribed from upstream README 2026-10-02. Kept whole so an upstream key this
+# role does not set is still written at its documented default rather than lost.
+openlinkhub_config_defaults:
+  debug: false
+  listenPort: 27003
+  listenAddress: "127.0.0.1"
+  cpuSensorChip: k10temp
+  manual: false
+  frontend: true
+  metrics: true
+  resumeDelay: 15000
+  memory: false
+  memorySmBus: "i2c-0"
+  memoryType: 4
+  exclude: []
+  decodeMemorySku: true
+  memorySku: ""
+  logFile: ""
+  logLevel: info
+  enhancementKits: []
+  temperatureOffset: 0
+  amdGpuIndex: 0
+  amdsmiPath: ""
+  cpuTempFile: ""
+  graphProfiles: false
+  ramTempViaHwmon: false
+  nvidiaGpuIndex: [0]
+  defaultNvidiaGPU: 0
+  enableGamepad: true
+  enableMotherboard: false
+  motherboardBiosOnExit: false
+
+openlinkhub_listen_address: "127.0.0.1"     # Invariant 3. preflight asserts it
+openlinkhub_cpu_sensor_chip: k10temp        # 5900X; zenpower is not installed
+openlinkhub_amd_gpu_index: 0                # single GPU
+# Verified present on the host 2026-10-02. Without it the chassis fans cannot
+# follow GPU temperature, which is the only sensor that matters on this box.
+openlinkhub_amdsmi_path: /opt/rocm/bin/amd-smi
+openlinkhub_graph_profiles: true            # interpolated curves, not steps
+
+# PWM headers on the MSI X570 Tomahawk. Out of scope, and motherboardBiosOnExit
+# adds a failure mode on shutdown.
+openlinkhub_enable_motherboard: false
+
+# DDR4 lighting over SMBus — the one function OpenRGB was still needed for.
+# Staged separately on purpose: a wrong bus id stalls the SMBus. Enable only
+# after the fans are proven, and set the bus explicitly; preflight refuses the
+# pair (true, "") rather than guessing. 2x16 GB CMR32GX4M2C3200C16, DDR4.
+openlinkhub_memory_enabled: false
+openlinkhub_memory_smbus: ""
+openlinkhub_memory_type: 4

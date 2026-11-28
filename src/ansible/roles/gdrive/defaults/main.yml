@@ -1,0 +1,75 @@
+---
+# Google Drive for admin_user: rclone bisync between ~/GoogleDrive and the
+# `gdrive:` remote, run by a systemd user timer. ~/GoogleDrive is a bind mount
+# of /srv/sync/GoogleDrive (sync on the 860 EVO), set in fstab the same way
+# as ~/OneDrive and ~/Dropbox (reinstall runbook Phase 10).
+# Status: UNTESTED on quantum (written 2026-10-20 from the vault).
+#
+# This is cloud STORAGE, not a cloud model, so Invariant 1 does not cover it,
+# and the §4.1 classification policy that should rule on it does not exist.
+# Until it does, the role enforces the one rule it can: nothing under the
+# vault, /srv (other than the bind source) or a system path may be synced.
+
+gdrive_state: present               # present | absent
+
+# --- rclone: pinned upstream release ------------------------------------------
+# Kubuntu 26.04 ships rclone 1.60.1, older than the bisync flags this role
+# relies on (--resilient, --recover, --conflict-resolve). Read 2026-10-20:
+# v1.75.2, released 2026-10-09. sha256 from downloads.rclone.org SHA256SUMS
+# and re-measured on the downloaded zip (both 349ac8fb…).
+rclone_version: "1.75.2"
+rclone_sha256: 349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702
+rclone_url: "https://downloads.rclone.org/v{{ rclone_version }}/rclone-v{{ rclone_version }}-linux-amd64.zip"
+rclone_root: /opt/rclone
+rclone_dir: "{{ rclone_root }}/rclone-v{{ rclone_version }}-linux-amd64"
+rclone_bin: "{{ rclone_dir }}/rclone"
+rclone_cache: /var/cache/rclone
+# /usr/local/bin/rclone -> the pinned binary, so an interactive `rclone config`
+# uses the same version as the timer. The units call rclone_bin directly.
+rclone_link: /usr/local/bin/rclone
+
+# --- Remote --------------------------------------------------------------------
+# Created once, interactively, by `rclone config` (Google OAuth in the browser).
+# The role never creates or reads it: the token is a bearer credential and
+# stays in ~/.config/rclone/rclone.conf (0600), outside the vault.
+gdrive_remote: gdrive
+gdrive_remote_path: ""              # "" = the root of My Drive
+gdrive_expected_type: drive         # `rclone listremotes --long` must report this
+
+# --- Local side ----------------------------------------------------------------
+gdrive_sync_dir: "~/GoogleDrive"
+gdrive_bind_parent: /srv/sync       # must be a mount point (sync); fail closed otherwise
+gdrive_bind_source: /srv/sync/GoogleDrive
+# Same options as the OneDrive and Dropbox binds (runbook Phase 10).
+gdrive_bind_opts: "bind,nodev,nosuid,noexec,nofail,x-systemd.requires-mounts-for={{ gdrive_bind_parent }}"
+# The empty directory under the bind is made immutable (as done by hand for
+# ~/OneDrive), so nothing can write to the root file system while the bind is down.
+gdrive_mountpoint_immutable: true
+
+# --- bisync --------------------------------------------------------------------
+gdrive_timer_enabled: true
+gdrive_interval: 15min              # OnUnitInactiveSec: never overlaps a long run
+gdrive_conflict_resolve: newer      # newer wins; the loser is kept as <name>.conflictN
+gdrive_resync_mode: newer           # first run only (no bisync state yet); resync never deletes
+gdrive_max_delete_percent: 20       # bisync aborts if more than this % would be deleted
+# Google Docs/Sheets/Slides have no file form, so a two-way sync of their
+# exports would turn them into uploaded .docx copies. Skip them; use the web UI.
+gdrive_skip_gdocs: true
+gdrive_skip_shortcuts: true
+gdrive_extra_args: []               # e.g. ["--exclude", "Takeout/**"]
+gdrive_script: /usr/local/libexec/gdrive-bisync
+gdrive_run_timeout: 6h              # the first resync downloads the whole Drive
+
+# Paths the sync_dir may not be inside of, or contain. Extend, do not shrink.
+gdrive_forbidden_roots:
+  - "{{ vault_path }}"
+  - /srv
+  - /var/lib
+  - /etc
+  - /opt
+# Other sync clients' folders: two clients in one tree sync each other's files.
+gdrive_other_sync_dirs: ["~/OneDrive", "~/Dropbox", "~/ObsidianVaults"]
+
+# --- Rollback ------------------------------------------------------------------
+gdrive_purge_user_data: false       # with state=absent: `rclone config delete gdrive` and the bisync state (NOT the synced files)
+gdrive_remove_rclone: false         # with state=absent: also remove /opt/rclone (vault_publish, P4, will use it too)

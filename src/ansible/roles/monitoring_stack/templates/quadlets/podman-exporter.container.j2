@@ -1,0 +1,19 @@
+{% set c = monitoring_stack_containers | selectattr('name', 'equalto', 'podman-exporter') | first %}
+{% include 'quadlets/_head.j2' %}
+ReadOnly=true
+# The rootless Podman socket of {{ admin_user }}: read by the exporter, but the
+# socket itself grants that user's full container control (Risk Register §7).
+Volume=%t/podman/podman.sock:/run/podman/podman.sock
+Environment=CONTAINER_HOST=unix:///run/podman/podman.sock
+# The podman client library stats $HOME/.config at start. keep-id gives the
+# container user HOME=/home, which does not exist in this read-only image
+# (live 2026-10-05: "stat /home/.config: no such file or directory", exit 1).
+# /tmp is the tmpfs Podman mounts on a read-only container.
+Environment=HOME=/tmp
+Exec=--collector.enable-all --web.listen-address=127.0.0.1:{{ ports.podman_exporter }}
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

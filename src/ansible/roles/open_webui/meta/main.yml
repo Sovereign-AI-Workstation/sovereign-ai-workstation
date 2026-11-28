@@ -1,0 +1,8 @@
+---
+galaxy_info:
+  author: valdemar
+  description: Open WebUI as a rootless Podman pod
+  license: proprietary
+  min_ansible_version: "2.15"
+  platforms: [{name: Ubuntu, versions: [all]}]
+dependencies: []

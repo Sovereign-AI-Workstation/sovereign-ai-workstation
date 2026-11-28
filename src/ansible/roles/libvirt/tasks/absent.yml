@@ -1,0 +1,54 @@
+---
+# Rollback. Restores Ubuntu's access model (socket 0660 root:libvirt, auth
+# none) and optionally removes the packages. Never touches /srv/vm, its images,
+# the pool or guest definitions, or group membership.
+# Order is the reverse of access.yml: the socket closes BEFORE auth goes back
+# to none.
+- name: Remove the socket override
+  ansible.builtin.file:
+    path: /etc/systemd/system/libvirtd.socket.d/50-quantum-access.conf
+    state: absent
+  register: libvirt_rm_dropin
+
+- name: Restore auth_unix_rw = "none"
+  ansible.builtin.lineinfile:
+    path: /etc/libvirt/libvirtd.conf
+    regexp: '^auth_unix_rw\s*='
+    line: 'auth_unix_rw = "none"'
+    create: false
+  register: libvirt_rm_auth
+  failed_when: false
+
+- name: Apply (daemon-reload, restart libvirtd and its sockets)
+  ansible.builtin.command:
+    argv: "{{ ['systemctl'] + item }}"
+  loop:
+    - [daemon-reload]
+    - [stop, libvirtd.service, libvirtd.socket, libvirtd-ro.socket, libvirtd-admin.socket]
+    - [start, libvirtd.socket, libvirtd-ro.socket, libvirtd-admin.socket, libvirtd.service]
+  loop_control: {label: "{{ item | first }}"}
+  changed_when: true
+  when: (libvirt_rm_dropin is changed or libvirt_rm_auth is changed) and not libvirt_remove_packages | bool
+
+- name: Remove the packages (not purged; config and /srv/vm stay)
+  ansible.builtin.apt:
+    name: "{{ libvirt_packages }}"
+    state: absent
+    purge: false
+  when: libvirt_remove_packages | bool
+
+- name: Stop and disable the guest backup timer (the backup sets stay)
+  ansible.builtin.systemd_service:
+    name: libvirt-guest-backup.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Remove the backup script and units
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ libvirt_backup_script }}"
+    - /etc/systemd/system/libvirt-guest-backup.service
+    - /etc/systemd/system/libvirt-guest-backup.timer

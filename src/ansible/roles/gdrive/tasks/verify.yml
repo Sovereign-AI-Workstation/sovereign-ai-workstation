@@ -1,0 +1,85 @@
+---
+- name: Check the rclone binary on disk
+  ansible.builtin.stat:
+    path: "{{ rclone_bin }}"
+  register: gdrive_rclone_stat
+  check_mode: false
+
+- name: Require a root-owned rclone of the pinned version
+  ansible.builtin.assert:
+    that:
+      - gdrive_rclone_stat.stat.exists
+      - gdrive_rclone_stat.stat.pw_name == 'root'
+      - not gdrive_rclone_stat.stat.woth and not gdrive_rclone_stat.stat.wgrp
+    fail_msg: "{{ rclone_bin }} is missing or writable by non-root."
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Read the rclone version
+  become: false
+  ansible.builtin.command:
+    argv: ["{{ rclone_bin }}", version]
+  register: gdrive_rclone_version
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Require the pinned version
+  ansible.builtin.assert:
+    that: (gdrive_rclone_version.stdout_lines | first) == 'rclone v' ~ rclone_version
+    fail_msg: "{{ gdrive_rclone_version.stdout_lines | first }} installed, expected v{{ rclone_version }}."
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Read the bind
+  ansible.builtin.command:
+    argv: [findmnt, -rn, -o, "FSROOT,OPTIONS", -M, "{{ gdrive_sync_dir_abs }}"]
+  register: gdrive_verify_mnt
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Require the bind from sync, with noexec,nodev,nosuid
+  ansible.builtin.assert:
+    that:
+      - gdrive_verify_mnt.rc == 0
+      - (gdrive_verify_mnt.stdout.split(' ') | first) == gdrive_bind_fsroot_expected
+      - "'noexec' in gdrive_verify_mnt.stdout"
+      - "'nodev' in gdrive_verify_mnt.stdout"
+      - "'nosuid' in gdrive_verify_mnt.stdout"
+    fail_msg: "{{ gdrive_sync_dir_abs }}: {{ gdrive_verify_mnt.stdout | default('not mounted') }}"
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Read the timer and the last run
+  become: false
+  ansible.builtin.command:
+    argv: [systemctl, --user, show, gdrive-bisync.timer, gdrive-bisync.service,
+           -p, Id, -p, UnitFileState, -p, ActiveState, -p, Result, -p, ExecMainExitTimestamp]
+  register: gdrive_verify_units
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Report
+  ansible.builtin.debug:
+    msg:
+      - "{{ gdrive_rclone_version.stdout_lines | default(['rclone: not installed yet (dry run)']) | first }} at {{ rclone_bin }}"
+      - "{{ gdrive_sync_dir_abs }} <- {{ gdrive_bind_source }} ({{ 'mounted' if gdrive_verify_mnt.rc == 0 else 'NOT mounted' }})"
+      - "{{ gdrive_verify_units.stdout_lines | default([]) | join(' ') }}"
+      - "{{ ready_msg if gdrive_remote_ready | bool else (pending_msg if gdrive_remotes.rc == 0 else unknown_msg) }}"
+  vars:
+    unknown_msg: >-
+      Remote {{ gdrive_remote }}: unknown, {{ rclone_bin }} is not installed yet
+      (dry run). The apply run checks it; the timer stays off until it exists.
+    ready_msg: >-
+      Remote {{ gdrive_remote }}: found; timer
+      {{ 'enabled' if gdrive_timer_enabled | bool else 'disabled by gdrive_timer_enabled' }}.
+      Logs: journalctl --user -u gdrive-bisync
+    pending_msg: >-
+      Remote {{ gdrive_remote }}: missing, so the timer stays off. One manual
+      step: run `rclone config`, n) new remote, name {{ gdrive_remote }},
+      storage drive, your own OAuth client_id and client_secret (pasted at the
+      prompt, never on the command line), scope 1 (drive), auto config yes
+      (browser sign-in). Then `make redo-gdrive gdrive`: the first timer run is
+      a --resync that downloads the Drive into {{ gdrive_bind_source }}.

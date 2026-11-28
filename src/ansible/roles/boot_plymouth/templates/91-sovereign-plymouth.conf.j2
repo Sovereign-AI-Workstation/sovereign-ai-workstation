@@ -1,0 +1,6 @@
+# {{ ansible_managed }}
+# Plymouth and its theme in the initrd, with amdgpu for early KMS, so the
+# splash (and the passphrase prompt, if the TPM refuses) draws at native
+# resolution. The TPM2 unlock drop-in is 90-sovereign-tpm2.conf.
+add_dracutmodules+=" plymouth "
+add_drivers+=" amdgpu "

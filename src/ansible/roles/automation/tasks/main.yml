@@ -1,0 +1,89 @@
+---
+- name: Assert the power profiles are inside the hardware range
+  # H2: the documented profiles were not. Fail here rather than let rocm-smi
+  # clamp or refuse silently at runtime.
+  ansible.builtin.assert:
+    that:
+      - power_quiet_w | int >= gpu_power_cap_min_w | int
+      - power_perf_w  | int <= gpu_power_cap_max_w | int
+      - power_quiet_w | int <= power_perf_w | int
+    fail_msg: >-
+      Power profiles must sit within {{ gpu_power_cap_min_w }}-{{ gpu_power_cap_max_w }} W
+      as reported by power1_cap_min/max. Got quiet={{ power_quiet_w }},
+      perf={{ power_perf_w }}.
+    quiet: true
+
+- name: Install the GPU power and fan control script
+  ansible.builtin.template:
+    src: ai-power-control.j2
+    dest: /usr/local/bin/ai-power-control
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the SQLite state backup script
+  ansible.builtin.template:
+    src: ai-state-backup.j2
+    dest: /usr/local/bin/ai-state-backup
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Schedule the midnight state backup
+  ansible.builtin.cron:
+    name: Midnight SQLite state backups and rotation
+    minute: "0"
+    hour: "0"
+    job: /usr/local/bin/ai-state-backup >> /var/log/ai-state-backup.log 2>&1
+
+- name: Install the vault git sync script
+  ansible.builtin.template:
+    src: ai-obsidian-sync.j2
+    dest: /usr/local/bin/ai-obsidian-sync
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure the sync log directory exists
+  # The cron line appends to a log here; with the directory missing the
+  # redirection fails and the job never runs at all.
+  become: false
+  ansible.builtin.file:
+    path: ~/.local/share
+    state: directory
+    mode: "0700"
+
+- name: Keep the vendored build output out of the vault's git history
+  ansible.builtin.lineinfile:
+    path: "{{ vault_git_root }}/.gitignore"
+    line: "{{ item }}"
+    state: present
+    create: false
+  loop: "{{ vault_gitignore_additions }}"
+  failed_when: false
+
+- name: Schedule the vault git sync
+  ansible.builtin.cron:
+    name: Obsidian Git-Vault Synchronizer
+    minute: "{{ obsidian_sync_minute }}"
+    job: >-
+      /usr/local/bin/ai-obsidian-sync >>
+      /home/{{ admin_user }}/.local/share/ai-obsidian-sync.log 2>&1
+    user: "{{ admin_user }}"
+
+- name: Install the host stress test
+  ansible.builtin.copy:
+    src: "{{ sovereign_src_root }}/stress_test/stress_test.py"
+    dest: /usr/local/bin/sovereign-stress-test
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Note what these scripts do not yet do
+  ansible.builtin.debug:
+    msg: >-
+      D12 open: the backup covers {{ backup_databases | map(attribute='label') | join(', ') }}
+      only, the target is 457 GiB against a 423 GiB root (H6), and no restore has
+      ever been tested. The vault sync commits every {{ obsidian_sync_minute }}
+      with a generic message — commit meaningful changes by hand first or the
+      history is lost.

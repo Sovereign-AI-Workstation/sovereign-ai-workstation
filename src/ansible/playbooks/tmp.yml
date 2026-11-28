@@ -1,0 +1,14 @@
+---
+# GUARDED: edits /etc/fstab (the /tmp row only) and resizes the live /tmp.
+# Never part of site.yml. `make tmp`; dry run: `make plan-tmp`.
+#
+#   sudo -v && ansible-playbook --check --diff playbooks/tmp.yml
+#
+# Rollback: restore the /etc/fstab.<pid>.<date>~ backup the mount module writes,
+# then `sudo systemctl daemon-reload && sudo mount -o remount,size=<old> /tmp`.
+# (tmpfs has no "unset size" remount; the implicit cap is 50 % of RAM.)
+- name: /tmp tmpfs size (H5)
+  hosts: quantum
+  gather_facts: true
+  roles:
+    - {role: tmp_tmpfs, tags: [tmp]}

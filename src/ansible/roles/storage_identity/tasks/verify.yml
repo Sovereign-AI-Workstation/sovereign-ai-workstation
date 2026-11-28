@@ -1,0 +1,32 @@
+---
+# ntfs3 may accept a remount and silently keep the old uid/gid/masks, so the
+# result is re-read from freshly gathered facts rather than assumed.
+- name: Remount the volumes this run changed
+  ansible.posix.mount:
+    path: "{{ item }}"
+    state: remounted
+  register: storage_remount
+  failed_when: false
+  loop: "{{ storage_target_mounts }}"
+  when: not ansible_check_mode
+
+- name: Re-gather mount facts after the remount
+  ansible.builtin.setup:
+    gather_subset: ["!all", "mounts"]
+  when: not ansible_check_mode
+
+- name: State plainly whether the new options took effect or a reboot is needed
+  ansible.builtin.debug:
+    msg: >-
+      {{ item }} is live with: {{ _opts }}.
+      {{ 'Group write (gid=' ~ quantum_gid ~ ') is ACTIVE.'
+         if ('gid=' ~ quantum_gid) in _opts
+         else 'Group write is NOT active: ntfs3 kept the old options across the
+               remount. fstab is correct, so a reboot — or a umount/mount once
+               nothing holds the mount — will apply it. Do not force a umount.' }}
+  vars:
+    _opts: >-
+      {{ ansible_facts.mounts | selectattr('mount', 'equalto', item)
+         | map(attribute='options') | first | default('(not read)') }}
+  loop: "{{ storage_target_mounts }}"
+  when: not ansible_check_mode

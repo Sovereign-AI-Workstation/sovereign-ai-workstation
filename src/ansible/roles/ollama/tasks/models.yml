@@ -1,0 +1,68 @@
+---
+# `ollama create` copies the GGUF into the blob store under OLLAMA_MODELS:
+# roughly 59.8 GiB for the set below. There is no supported way to reference a
+# GGUF in place. Because the store is shared with Ollama on Windows, an import
+# here appears in both boots.
+- name: Check which GGUF sources are present
+  ansible.builtin.stat:
+    path: "{{ item.gguf }}"
+    get_checksum: false
+  register: ollama_gguf
+  loop: "{{ ollama_models }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Report any missing GGUF
+  ansible.builtin.debug:
+    msg: "{{ item.item.name }}: {{ item.item.gguf }} is not present; skipping."
+  loop: "{{ ollama_gguf.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: not item.stat.exists
+
+- name: Create the Modelfile directory
+  ansible.builtin.file:
+    path: "{{ ollama_home }}/modelfiles"
+    state: directory
+    owner: ollama
+    group: ollama
+    mode: "0750"
+  when: not ansible_check_mode
+
+- name: Write the Modelfiles
+  ansible.builtin.template:
+    src: Modelfile.j2
+    dest: "{{ ollama_home }}/modelfiles/{{ item.item.name }}.Modelfile"
+    owner: ollama
+    group: ollama
+    mode: "0644"
+  vars:
+    model: "{{ item.item }}"
+  loop: "{{ ollama_gguf.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: item.stat.exists and not ansible_check_mode
+
+- name: List the models Ollama already serves
+  ansible.builtin.command:
+    argv: [/usr/local/bin/ollama, list]
+  register: ollama_list
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Create the derived models
+  # creates: is not usable here — the artefact is inside Ollama's store, not a
+  # path. The name check against `ollama list` is what makes this idempotent.
+  ansible.builtin.command:
+    argv: [/usr/local/bin/ollama, create, "{{ item.item.name }}",
+           -f, "{{ ollama_home }}/modelfiles/{{ item.item.name }}.Modelfile"]
+  register: ollama_create
+  changed_when: ollama_create.rc == 0
+  loop: "{{ ollama_gguf.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when:
+    - item.stat.exists
+    - not ansible_check_mode
+    - item.item.name not in (ollama_list.stdout | default(''))

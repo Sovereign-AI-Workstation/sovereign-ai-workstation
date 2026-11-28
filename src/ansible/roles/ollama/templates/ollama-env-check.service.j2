@@ -1,0 +1,15 @@
+# {{ ansible_managed }}
+# Rendered by roles/ollama. Do not edit on the host.
+[Unit]
+Description=Validate /etc/default/ollama before Ollama starts
+Before=ollama.service
+RequiresMountsFor={{ ollama_models_dir }}
+
+[Service]
+Type=oneshot
+# No RemainAfterExit: the unit goes inactive after each run, so every
+# (re)start of ollama.service re-runs the check.
+EnvironmentFile=/etc/default/ollama
+ExecStart=/usr/local/libexec/ollama-env-check
+PrivateNetwork=yes
+NoNewPrivileges=yes

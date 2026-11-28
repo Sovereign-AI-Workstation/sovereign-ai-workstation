@@ -1,0 +1,32 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Lemonade Server, image generation via sd-cpp (rootless, loopback only, no egress)
+RequiresMountsFor={{ lemonade_root }}
+
+[Container]
+ContainerName=lemonade
+Image={{ lemonade_image | regex_replace(':[^:/]+$', '') }}@{{ lemonade_image_digest }}
+# Internal network: no route out. Only 127.0.0.1:{{ ports.lemonade }} is published;
+# Lemonade's websocket port (9000 by default, step-ca's port on the host) stays
+# inside the container's namespace.
+Network={{ lemonade_network }}.network
+PublishPort=127.0.0.1:{{ ports.lemonade }}:{{ lemonade_container_port }}
+# GPU: render (990) and video (44) come from admin_user via keep-groups (crun).
+UserNS=keep-id
+GroupAdd=keep-groups
+AddDevice=/dev/kfd
+AddDevice=/dev/dri
+Volume={{ lemonade_root }}/huggingface:/opt/lemonade/.cache/huggingface
+Volume={{ lemonade_root }}/cache:/opt/lemonade/.cache/lemonade
+Volume={{ lemonade_root }}/llama:/opt/lemonade/llama
+Volume={{ lemonade_root }}/config:/opt/lemonade/.config/lemonade
+NoNewPrivileges=true
+# No LEMONADE_*_API_KEY, ever: verify asserts the container environment.
+Exec=./lemond --host 0.0.0.0 --port {{ lemonade_container_port }}
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

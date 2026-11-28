@@ -1,0 +1,13 @@
+{% set c = monitoring_stack_containers | selectattr('name', 'equalto', 'prometheus') | first %}
+{% include 'quadlets/_head.j2' %}
+ReadOnly=true
+Volume={{ monitoring_stack_config | expanduser }}/prometheus:/etc/prometheus:ro
+Volume={{ monitoring_stack_data }}/prometheus:/prometheus
+Exec=--config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time={{ monitoring_stack_retention_days }}d --web.listen-address=127.0.0.1:{{ ports.prometheus }}
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

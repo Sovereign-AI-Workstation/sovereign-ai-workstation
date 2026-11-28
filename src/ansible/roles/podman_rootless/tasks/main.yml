@@ -1,0 +1,56 @@
+---
+# Rootless Podman for the admin user. The graphroot is redirected onto the SATA
+# sandbox SSD so container writes stay off the OS NVMe's write budget.
+- name: Read which filesystem holds the graphroot's volume
+  ansible.builtin.command:
+    argv: [findmnt, -rno, SOURCE, -M, "{{ podman_graphroot_mount }}"]
+  register: podman_graphroot_fs
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse unless that volume is mounted
+  ansible.builtin.assert:
+    that:
+      - podman_graphroot_fs.rc == 0
+      - podman_graphroot is match(podman_graphroot_mount ~ '/')
+    fail_msg: >-
+      {{ podman_graphroot_mount }} is not mounted (or podman_graphroot is not under
+      it). Creating {{ podman_graphroot }} now would put the rootless store on the
+      root disk (CNT-1). Mount the volume first.
+    quiet: true
+
+- name: Create the graphroot
+  ansible.builtin.file:
+    path: "{{ podman_graphroot }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+
+- name: Ensure the user containers configuration directory exists
+  become: false
+  ansible.builtin.file:
+    path: ~/.config/containers
+    state: directory
+    mode: "0700"
+
+# ansible_managed is injected by the template action plugin only. In copy's
+# `content:` it is an undefined variable and fails the task, so this file is a
+# template rather than inline content.
+- name: Redirect the rootless graphroot
+  become: false
+  ansible.builtin.template:
+    src: storage.conf.j2
+    dest: ~/.config/containers/storage.conf
+    mode: "0600"
+
+- name: Enable the rootless Podman socket
+  # The gateway uses it to start the Filesystem MCP server as a sibling
+  # container. It holds the rootless socket — Risk Register §7.
+  become: false
+  ansible.builtin.systemd_service:
+    name: podman.socket
+    scope: user
+    enabled: true
+    state: started

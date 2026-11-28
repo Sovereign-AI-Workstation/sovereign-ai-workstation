@@ -1,0 +1,9 @@
+---
+# Order (Invariant 7): fence loaded and verified BEFORE anything can run as the
+# hermes uid. Status: UNTESTED on quantum.
+- {name: "Preflight", ansible.builtin.import_tasks: preflight.yml, tags: [hermes-preflight]}
+- {name: "Account and workspace", ansible.builtin.import_tasks: account.yml}
+- {name: "Egress fence", ansible.builtin.import_tasks: fence.yml}
+- {name: "Install from pinned source", ansible.builtin.import_tasks: install.yml}
+- {name: "Configuration, launcher and token", ansible.builtin.import_tasks: config.yml}
+- {name: "Verify", ansible.builtin.import_tasks: verify.yml, tags: [hermes-verify]}

@@ -1,0 +1,204 @@
+---
+# ---------- preflight (read-only; runs in --check too) ----------
+- name: Validate theme name
+  ansible.builtin.assert:
+    that: sovereign_boot_theme is match('^[a-z0-9][a-z0-9-]*$')
+    fail_msg: "theme name must be lower-case letters, digits, hyphens"
+  tags: [always]
+
+# Since 18 Oct the initramfs is built by dracut (TPM2 unlock of the root needs
+# systemd-cryptsetup in the initrd; reinstall runbook 8.4). This role was written
+# for initramfs-tools and is ported here (runbook 0.11).
+- name: Check whether dracut and initramfs-tools are installed
+  ansible.builtin.command: dpkg-query -W -f='${Package} ${Status}\n' dracut initramfs-tools
+  register: sb_generators
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Assert the initramfs generator is dracut, and initramfs-tools is gone
+  ansible.builtin.assert:
+    that:
+      - sb_generators.stdout is search('(?m)^dracut install ok installed')
+      - sb_generators.stdout is not search('(?m)^initramfs-tools install ok installed')
+    fail_msg: >-
+      This role targets dracut (reinstall runbook 8.4). Found: {{ sb_generators.stdout_lines }}.
+      Do not install initramfs-tools: it drops the TPM2 unlock of the root.
+  tags: [always]
+
+- name: Check that dracut offers the plymouth module
+  ansible.builtin.shell: |
+    set -o pipefail
+    dracut --list-modules 2>/dev/null | grep -cx plymouth || true
+  args:
+    executable: /bin/bash
+  register: sb_dracut_plymouth
+  changed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Assert the dracut plymouth module exists
+  ansible.builtin.assert:
+    that: (sb_dracut_plymouth.stdout | int) > 0
+    fail_msg: "dracut has no plymouth module; is the plymouth package installed?"
+  tags: [always]
+
+- name: Locate the Plymouth script plugin
+  ansible.builtin.command: find /usr/lib -path '*/plymouth/script.so' -print -quit
+  register: sb_script_plugin
+  changed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Assert the script plugin exists
+  ansible.builtin.assert:
+    that: sb_script_plugin.stdout | length > 0
+    fail_msg: "Plymouth script.so not found; install the package that ships it (plymouth-themes on Ubuntu)"
+  tags: [always]
+
+# Reported only: converge adds amdgpu through a dracut drop-in, and verify
+# asserts it after the rebuild. Asserting it here would block the fix.
+- name: Count amdgpu.ko in the running kernel's initrd (early KMS)
+  ansible.builtin.shell: |
+    set -o pipefail
+    lsinitrd "/boot/initrd.img-$(uname -r)" | grep -c '/amdgpu\.ko' || true
+  args:
+    executable: /bin/bash
+  register: sb_amdgpu
+  changed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Report early KMS
+  ansible.builtin.debug:
+    msg: "amdgpu in the current initrd: {{ 'yes' if (sb_amdgpu.stdout | int) > 0 else 'no; the dracut drop-in below adds it' }}"
+  tags: [always]
+
+- name: Detect the connected monitor's preferred mode
+  ansible.builtin.shell: |
+    for c in /sys/class/drm/card*-*; do
+      [ "$(cat "$c/status" 2>/dev/null)" = connected ] || continue
+      m="$(head -n1 "$c/modes" 2>/dev/null)"
+      [ -n "$m" ] && { echo "$m"; break; }
+    done
+  register: sb_drm_mode
+  changed_when: false
+  check_mode: false
+  when: sovereign_boot_resolution | length == 0
+  tags: [always]
+
+- name: Read current state (grub, plymouthd.conf, alternative)
+  tags: [always]
+  block:
+    - name: Read /etc/default/grub
+      ansible.builtin.slurp:
+        src: "{{ sovereign_boot_grub_file }}"
+      register: sb_grub_raw
+
+    - name: Stat plymouthd.conf
+      ansible.builtin.stat:
+        path: "{{ sovereign_boot_plymouthd_conf }}"
+      register: sb_pconf_stat
+
+    - name: Read plymouthd.conf
+      ansible.builtin.slurp:
+        src: "{{ sovereign_boot_plymouthd_conf }}"
+      register: sb_pconf_raw
+      when: sb_pconf_stat.stat.exists
+
+    - name: Query the default.plymouth alternative
+      ansible.builtin.command: update-alternatives --query default.plymouth
+      register: sb_alt
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+- name: Derive current values and targets
+  ansible.builtin.set_fact:
+    sb_resolution: "{{ sovereign_boot_resolution if sovereign_boot_resolution | length > 0 else sb_drm_mode.stdout | trim }}"
+    sb_grub: "{{ sb_grub_raw.content | b64decode }}"
+    sb_pconf: "{{ (sb_pconf_raw.content | b64decode) if sb_pconf_stat.stat.exists else '' }}"
+  tags: [always]
+
+- name: Derive original values
+  ansible.builtin.set_fact:
+    sb_orig:
+      ORIG_PLYMOUTHD_THEME: "{{ sb_pconf | regex_findall('(?m)^Theme=(.*)$') | last | default(sovereign_boot_unset) }}"
+      ORIG_ALT_VALUE: "{{ sb_alt.stdout | regex_findall('(?m)^Value: (.*)$') | last | default('') }}"
+      ORIG_ALT_STATUS: "{{ sb_alt.stdout | regex_findall('(?m)^Status: (.*)$') | last | default('') }}"
+      ORIG_GRUB_GFXMODE: "{{ sb_grub | regex_findall('(?m)^GRUB_GFXMODE=(.*)$') | last | default(sovereign_boot_unset) }}"
+      ORIG_GRUB_GFXPAYLOAD_LINUX: "{{ sb_grub | regex_findall('(?m)^GRUB_GFXPAYLOAD_LINUX=(.*)$') | last | default(sovereign_boot_unset) }}"
+      ORIG_GRUB_BACKGROUND: "{{ sb_grub | regex_findall('(?m)^GRUB_BACKGROUND=(.*)$') | last | default(sovereign_boot_unset) }}"
+      ORIG_GRUB_CMDLINE_LINUX_DEFAULT: "{{ sb_grub | regex_findall('(?m)^GRUB_CMDLINE_LINUX_DEFAULT=(.*)$') | last | default(sovereign_boot_unset) }}"
+      INSTALLED_THEME_NAME: "{{ sovereign_boot_theme }}"
+  tags: [always]
+
+# Adds missing tokens, keeps existing ones and their order. A token counts
+# as present if its key (the part before '=') is present, so an existing
+# loglevel=7 is left alone. Same rule as install_plymouth_theme.sh.
+- name: Compute the new kernel command line
+  ansible.builtin.set_fact:
+    sb_new_cmdline: >-
+      {%- set raw = sb_orig.ORIG_GRUB_CMDLINE_LINUX_DEFAULT -%}
+      {%- set out = [] if raw == sovereign_boot_unset else (raw | regex_replace('^"|"$', '')).split() -%}
+      {%- for t in sovereign_boot_quiet_tokens -%}
+        {%- if (t | regex_replace('=.*$', '')) not in (out | map('regex_replace', '=.*$', '') | list) -%}
+          {%- set _ = out.append(t) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out | join(' ') }}
+  when: sovereign_boot_quiet | bool
+  tags: [always]
+
+- name: Assert the resolution is WxH
+  ansible.builtin.assert:
+    that: sb_resolution is match('^[0-9]+x[0-9]+$')
+    fail_msg: "no connected monitor found or bad sovereign_boot_resolution: '{{ sb_resolution }}'"
+  tags: [always]
+
+# ---------- rollback record (before any change) ----------
+- name: State directory
+  ansible.builtin.file:
+    path: "{{ sovereign_boot_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  tags: [always]
+
+- name: Record pre-install state once (read by uninstall_plymouth_theme.sh)
+  ansible.builtin.copy:
+    dest: "{{ sovereign_boot_state_dir }}/original.env"
+    content: |
+      {% for k, v in sb_orig.items() %}
+      {{ k }}={{ v | quote }}
+      {% endfor %}
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  tags: [always]
+
+- name: Stat the rollback record
+  ansible.builtin.stat:
+    path: "{{ sovereign_boot_state_dir }}/original.env"
+  register: sb_state_stat
+  tags: [always]
+
+- name: Read the rollback record
+  ansible.builtin.slurp:
+    src: "{{ sovereign_boot_state_dir }}/original.env"
+  register: sb_state_raw
+  when: sb_state_stat.stat.exists
+  tags: [always]
+
+- name: Add the command-line original to an older record that lacks it
+  ansible.builtin.lineinfile:
+    path: "{{ sovereign_boot_state_dir }}/original.env"
+    line: "ORIG_GRUB_CMDLINE_LINUX_DEFAULT={{ sb_orig.ORIG_GRUB_CMDLINE_LINUX_DEFAULT | quote }}"
+  when:
+    - sb_state_stat.stat.exists
+    - "'ORIG_GRUB_CMDLINE_LINUX_DEFAULT=' not in (sb_state_raw.content | b64decode)"
+  tags: [always]
+

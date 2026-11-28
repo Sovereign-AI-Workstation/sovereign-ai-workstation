@@ -1,0 +1,14 @@
+---
+- name: Reload user systemd for speech
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    daemon_reload: true
+
+- name: Restart speech
+  become: false
+  ansible.builtin.systemd_service:
+    name: speech.service
+    scope: user
+    state: restarted
+  when: not ansible_check_mode

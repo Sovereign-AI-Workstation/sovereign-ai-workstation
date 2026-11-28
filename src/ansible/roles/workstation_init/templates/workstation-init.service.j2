@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Sovereign AI Workstation Storage Validation and Service Orchestration
+After=network.target local-fs.target
+# step-ca and Caddy are user units of the stack user (Quadlets), so a system
+# unit cannot Want them; the script starts them through that user's manager.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/workstation-init.sh
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

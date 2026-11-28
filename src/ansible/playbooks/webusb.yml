@@ -1,0 +1,43 @@
+---
+# GUARDED: installs a udev rule. Never part of site.yml.
+# Gives the logged-in desktop user (active seat only, via logind ACL) access to
+# hidraw and raw USB devices so Chrome's WebHID/WebUSB can configure Keychron
+# keyboards and Pwnage mice. See the risk note in roles/webusb/templates/.
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/webusb.yml
+#   ansible-playbook playbooks/webusb.yml
+#   ansible-playbook playbooks/webusb.yml -e webusb_state=absent   # rollback
+#
+# UNTESTED on quantum.
+- name: WebHID / WebUSB device access for the desktop user
+  hosts: quantum
+  # Facts unprivileged; see playbooks/openlinkhub.yml for why.
+  gather_facts: false
+
+  pre_tasks:
+    - name: Gather facts without escalation
+      ansible.builtin.setup:
+      become: false
+      tags: [always]
+
+    - name: Check for cached sudo credentials
+      ansible.builtin.command: sudo -n true
+      become: false
+      register: webusb_sudo
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Assert sudo credentials are cached
+      ansible.builtin.assert:
+        that: webusb_sudo.rc == 0
+        fail_msg: >-
+          sudo has no cached credentials. Run `sudo -v` and start again within
+          15 minutes (-K does not work with sudo-rs; see ansible.cfg).
+      tags: [always]
+
+  roles:
+    - role: webusb
+      tags: [webusb, udev, peripherals]

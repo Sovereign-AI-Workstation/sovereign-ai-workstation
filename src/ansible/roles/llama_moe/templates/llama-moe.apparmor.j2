@@ -1,0 +1,72 @@
+# {{ ansible_managed }}
+# Rendered by roles/llama_moe to /etc/apparmor.d/{{ llama_moe_apparmor_profile }}.
+# Ollama's bundled llama-server run standalone with every MoE expert in RAM.
+# Derived from roles/ollama's profile (same binary, same runtime). Every rule is
+# [inf] until a complain-mode run is captured (2026-10-16).
+abi <abi/4.0>,
+include <tunables/global>
+
+profile {{ llama_moe_apparmor_profile }}{{ ' flags=(complain)' if llama_moe_apparmor_complain | bool else '' }} {
+  include <abstractions/base>
+  include <abstractions/{{ apparmor_gpu_abstraction }}>   # KFD, render nodes, topology
+
+  network inet stream,                     # the loopback listener
+  network inet6 stream,
+  network netlink raw,
+
+  {{ llama_moe_ollama_lib }}/ r,
+  {{ llama_moe_ollama_lib }}/** mr,        # ggml backends and the ROCm 7.2 runtime
+  {{ llama_moe_ollama_lib }}/llama-server mr,
+  /opt/ r,
+  /opt/rocm/** r,
+  /opt/rocm-*/** r,
+
+  owner @{PROC}/@{pid}/{stat,status,maps,cgroup,mountinfo,fd/} r,
+  @{PROC}/{cpuinfo,meminfo,stat} r,
+  @{sys}/devices/system/cpu/** r,
+  @{sys}/kernel/mm/transparent_hugepage/** r,
+
+  # Model store: read only.
+  {{ ollama_models_dir }}/ r,
+  {{ ollama_models_dir }}/** r,
+  deny {{ ollama_models_dir }}/** wl,
+
+  # comgr JIT scratch and cache (as observed for Ollama's runner, 2026-10-04).
+  /tmp/ r,
+  owner /tmp/comgr-*/ rw,
+  owner /tmp/comgr-*/** rwk,
+  owner /tmp/CompileSource-*.cli{,.tmp} rw,
+  # [obs 2026-10-16] comgr writes CompileSource-*.cli.tmp first, then renames it.
+  {{ llama_moe_state_dir }}/ r,
+  {{ llama_moe_state_dir }}/** rwk,
+  /var/lib/private/{{ llama_moe_state_dir | basename }}/ r,
+  /var/lib/private/{{ llama_moe_state_dir | basename }}/** rwk,
+  deny /dev/random w,
+  # [obs 2026-10-16] llama-server opens the root directory, its working
+  # directory as a service (ggml scanning cwd for backend libraries). The
+  # backend it needs loads anyway; denied quietly.
+  deny / r,
+  # [obs 2026-10-16] ollama and llama-server ask for CAP_SYS_ADMIN at start-up
+  # (5 denials, GPU discovery; serving works without it). Never granted: it is
+  # most of root. Denied quietly.
+  deny capability sys_admin,
+  deny /etc/vulkan/** r,                   # as for ollama (2026-10-16)
+  deny /usr/share/vulkan/** r,
+  @{sys}/bus/pci/drivers/amdgpu/ r,
+  @{sys}/devices/system/node/ r,
+  @{sys}/devices/system/node/** r,
+
+  signal (receive) peer=unconfined,
+  # Stacked label under NoNewPrivileges (seen for ollama-cpu, 2026-10-16).
+  signal (send, receive) peer={{ llama_moe_apparmor_profile }}{,//&unconfined},
+  /{sys/fs/cgroup,run/tetragon/cgroup2}/system.slice/{{ llama_moe_unit }}.service/{cpu.max,memory.max,memory.high} r,
+  @{PROC}/sys/net/core/somaxconn r,
+
+  deny /home/*/.ssh/** rw,
+  deny /home/*/.gnupg/** rw,
+  deny /root/** rw,
+  deny /etc/credstore/** rw,
+  deny /etc/step-ca/** rw,
+  deny /var/backups/** rw,
+  deny "{{ vault_path }}/**" rw,
+}

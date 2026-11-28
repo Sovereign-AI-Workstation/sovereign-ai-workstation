@@ -1,0 +1,56 @@
+// {{ ansible_managed }}
+// Grafana Alloy: ships logs to Loki on 127.0.0.1:{{ ports.loki }}. Nothing leaves
+// the host. Metrics are scraped by Prometheus, not pushed from here.
+
+loki.write "local" {
+  endpoint {
+    url = "http://127.0.0.1:{{ ports.loki }}/loki/api/v1/push"
+  }
+}
+
+// --- The journal: every system unit, and the user units of {{ admin_user }}
+// (step-ca, Caddy, the app pods and the compose stack log there through
+// podman's journald driver).
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal__systemd_user_unit"]
+    target_label  = "user_unit"
+  }
+  rule {
+    source_labels = ["__journal_container_name"]
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__journal_syslog_identifier"]
+    target_label  = "identifier"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+}
+
+loki.source.journal "journal" {
+  forward_to    = [loki.write.local.receiver]
+  relabel_rules = loki.relabel.journal.rules
+  max_age       = "12h"
+  labels        = { job = "journal", host = "{{ inventory_hostname }}" }
+}
+
+// --- Files that are not in the journal.
+{% for f in monitoring_host_log_files %}
+local.file_match "{{ f.job }}" {
+  path_targets = [{ "__path__" = "{{ f.path }}", "job" = "{{ f.job }}", "host" = "{{ inventory_hostname }}" }]
+}
+
+loki.source.file "{{ f.job }}" {
+  targets    = local.file_match.{{ f.job }}.targets
+  forward_to = [loki.write.local.receiver]
+}
+{% endfor %}

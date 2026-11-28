@@ -1,0 +1,58 @@
+---
+# Installs the pinned linux-enable-ir-emitter binary. The PAM hook that runs it
+# is in pam.yml; configuring the emitter is interactive and stays with the user.
+- name: Check whether the cache directory exists yet
+  ansible.builtin.stat:
+    path: "{{ biopass_cache_dir }}"
+  register: biopass_ir_cache_stat
+
+- name: Fetch the pinned linux-enable-ir-emitter release
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/EmixamPP/linux-enable-ir-emitter/releases/download/{{
+      biopass_ir_emitter_tag }}/{{ biopass_ir_emitter_asset }}
+    dest: "{{ biopass_cache_dir }}/{{ biopass_ir_emitter_asset }}"
+    checksum: "sha256:{{ biopass_ir_emitter_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: biopass_ir_cache_stat.stat.exists
+
+- name: Create the unpack directory
+  ansible.builtin.file:
+    path: "{{ biopass_cache_dir }}/ir-emitter-{{ biopass_ir_emitter_tag }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check the release is on disk
+  ansible.builtin.stat:
+    path: "{{ biopass_cache_dir }}/{{ biopass_ir_emitter_asset }}"
+  register: biopass_ir_tarball_stat
+
+- name: Unpack the release
+  ansible.builtin.unarchive:
+    src: "{{ biopass_cache_dir }}/{{ biopass_ir_emitter_asset }}"
+    dest: "{{ biopass_cache_dir }}/ir-emitter-{{ biopass_ir_emitter_tag }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "{{ biopass_cache_dir }}/ir-emitter-{{ biopass_ir_emitter_tag }}/linux-enable-ir-emitter"
+  when: biopass_ir_tarball_stat.stat.exists
+
+- name: Check the unpacked binary
+  ansible.builtin.stat:
+    path: "{{ biopass_cache_dir }}/ir-emitter-{{ biopass_ir_emitter_tag }}/linux-enable-ir-emitter"
+  register: biopass_ir_unpacked
+
+# root-owned, not user-writable: PAM executes it.
+- name: Install the binary
+  ansible.builtin.copy:
+    src: "{{ biopass_cache_dir }}/ir-emitter-{{ biopass_ir_emitter_tag }}/linux-enable-ir-emitter"
+    dest: "{{ biopass_ir_emitter_bin }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  when: biopass_ir_unpacked.stat.exists

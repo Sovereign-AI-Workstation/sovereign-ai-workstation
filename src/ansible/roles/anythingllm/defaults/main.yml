@@ -1,0 +1,15 @@
+---
+# AnythingLLM. Status: UNTESTED on quantum.
+# The storage path is the one roles/automation's ai-state-backup reads
+# (anythingllm.db lives in STORAGE_DIR).
+anythingllm_data: "{{ apps_data_root }}/anythingllm"
+# AnythingLLM reads secrets only from env or from /app/server/.env (no *_FILE
+# support), and rewrites that file itself when settings change in the UI. The
+# file lives here, 0600, outside the vault, and is mounted read-write.
+# AUTH_TOKEN in it is the login password.
+anythingllm_env_file: "~{{ admin_user }}/.config/sovereign-stack/credentials/anythingllm.env"
+anythingllm_url: https://anythingllm.sovereign.local
+# LanceDB vectors on their own NVMe (/var/lib/lancedb, ext4, a required mount
+# of workstation-init). AnythingLLM keeps them in $STORAGE_DIR/lancedb, so that
+# path is mounted from here; everything else stays in anythingllm_data.
+anythingllm_vectors: /var/lib/lancedb/anythingllm

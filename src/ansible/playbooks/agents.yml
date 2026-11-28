@@ -1,0 +1,8 @@
+---
+# OpenClaw and the host automation scripts. Safe to converge: neither touches a
+# boundary service or fstab.
+- name: Agents and host automation
+  hosts: quantum
+  roles:
+    - {role: openclaw,   tags: [openclaw, agents]}
+    - {role: automation, tags: [automation]}

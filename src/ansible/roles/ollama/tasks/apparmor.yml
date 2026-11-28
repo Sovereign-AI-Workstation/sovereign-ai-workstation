@@ -1,0 +1,54 @@
+---
+# Replace the path-attached profile with the named one. Unload first: deleting
+# the file leaves the profile in the kernel until reboot, still confining the
+# CLI. Unloading it makes any process under it unconfined, which here is the
+# daemon (restarted under the named profile by the handler) and nothing else.
+- name: Find legacy Ollama profiles
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  register: ollama_legacy_profile
+  loop: "{{ ollama_apparmor_legacy_profiles }}"
+
+- name: Unload legacy Ollama profiles
+  ansible.builtin.command:
+    argv: [apparmor_parser, -R, "{{ item.item }}"]
+  loop: "{{ ollama_legacy_profile.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists
+  register: ollama_legacy_unload
+  changed_when: ollama_legacy_unload.rc == 0
+  failed_when: false        # not loaded is the desired state too
+
+- name: Remove legacy Ollama profiles
+  ansible.builtin.file:
+    path: "{{ item.item }}"
+    state: absent
+  loop: "{{ ollama_legacy_profile.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: item.stat.exists
+
+- name: Deploy the Ollama AppArmor profile
+  # validate refuses a profile the parser cannot load, so a broken profile never
+  # reaches /etc/apparmor.d.
+  ansible.builtin.template:
+    src: ollama.apparmor.j2
+    dest: "/etc/apparmor.d/{{ ollama_apparmor_profile }}"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: apparmor_parser -Q -K %s
+  notify: [Reload the Ollama AppArmor profile, Restart Ollama]
+
+# no-handler suppressed: this IS the bridge into a handler: the abstraction is
+# registered by another role, so it cannot notify ours directly.
+- name: Reload the profile when the shared GPU abstraction changed
+  ansible.builtin.debug:
+    msg: abstractions/{{ apparmor_gpu_abstraction }} changed; reloading the ollama profile.
+  changed_when: true
+  # default({}): under --tags the apparmor_gpu task can be skipped without
+  # registering anything, and `is changed` on an undefined value is an error
+  # (`--tags rocm-apparmor`, 2026-10-16).
+  when: (apparmor_gpu_abstraction_file | default({})) is changed  # noqa: no-handler
+  notify: [Reload the Ollama AppArmor profile, Restart Ollama]

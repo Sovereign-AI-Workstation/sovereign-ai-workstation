@@ -1,0 +1,28 @@
+---
+- name: Set ownership of the VM volume root
+  # A fresh ext4 root is root:root 0755 from mkfs; declared here so it is a
+  # decision, not an accident.
+  ansible.builtin.file:
+    path: "{{ libvirt_vm_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ libvirt_vm_root_mode }}"
+
+- name: Create the pool directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop: "{{ libvirt_pools }}"
+  loop_control: {label: "{{ item.name }} {{ item.path }} {{ item.owner }}:{{ item.group }} {{ item.mode }}"}
+
+- name: Define, autostart and start each pool
+  ansible.builtin.include_tasks: pool.yml
+  loop: "{{ libvirt_pools }}"
+  loop_control:
+    loop_var: libvirt_pool
+    label: "{{ libvirt_pool.name }}"
+  when: not (ansible_check_mode and libvirt_missing | length > 0)

@@ -1,0 +1,539 @@
+---
+# sovereign-workstation-setup.yml
+# Ansible Playbook to provision and keep your Sovereign AI Workstation consistent.
+# Target OS: Kubuntu / Ubuntu 26.04 LTS (Bare-Metal)
+# Run with: ansible-playbook -K sovereign-workstation-setup.yml
+#   from this directory: the AppArmor profile and workstation-init.sh are
+#   deployed from their files in ../openclaw-apparmor-profile and
+#   ../workstation-init, so the playbook and those files cannot drift apart.
+#
+# This is the current playbook. new_sovereign-workstation-setup.yml (15 Sep) is
+# an older variant kept for reference; do not run it.
+#
+# Status of the 2026-09-22 corrections: ansible-playbook --syntax-check and
+# ansible-lint pass; not yet run against quantum. Run with --check --diff first.
+#
+# Open defect NOT fixed here (Review D2): Ollama still runs as root. Moving it
+# to the ollama user is coupled to moving its model store onto ext4 owned by
+# that user and to its AppArmor profile; changing the user alone is an outage.
+
+- name: Provision Sovereign AI Workstation Architecture
+  hosts: localhost
+  connection: local
+  become: true
+  vars:
+    admin_user: "{{ ansible_env.SUDO_USER | default(ansible_user_id) }}"
+    admin_group: "{{ admin_user }}"
+    fhs_mounts:
+      - { path: "/srv/projects", owner: "{{ admin_user }}", group: "{{ admin_group }}", mode: "0775" }
+      - { path: "/srv/corpora", owner: "{{ admin_user }}", group: "{{ admin_group }}", mode: "0775" }
+      - { path: "/var/backups", owner: "root", group: "root", mode: "0700" }
+      - { path: "/var/lib/containers", owner: "root", group: "root", mode: "0775" }
+      - { path: "/var/lib/lancedb", owner: "{{ admin_user }}", group: "{{ admin_group }}", mode: "0775" }
+
+  tasks:
+    # ==========================================
+    # 1. System Directories & FHS Infrastructure
+    # ==========================================
+    - name: Establish FHS-Compliant Storage Mounting Points
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ fhs_mounts }}"
+
+    - name: Ensure User-Space Home Directory Symlinks Exist
+      become: false
+      ansible.builtin.file:
+        src: "/srv/projects/{{ item.src }}"
+        dest: "~/{{ item.dest }}"
+        state: link
+        force: true
+      loop:
+        - { src: "workspace", dest: "workspace" }
+        - { src: "second-brain", dest: "second-brain" }
+
+    # ==========================================
+    # 2. System Dependency Installation
+    # ==========================================
+    - name: Install Fundamental CLI Utilities and Compilers
+      ansible.builtin.apt:
+        name:
+          - curl
+          - git
+          - sqlite3
+          - gnupg
+          - wget
+          - python3
+          - python3-pip
+          - python3-venv
+          # deb822_repository (the ROCm source below) needs python3-debian.
+          - python3-debian
+          - apparmor
+          - apparmor-utils
+          - podman
+          - podman-compose
+          - uidmap
+        state: present
+        update_cache: true
+
+    # ==========================================
+    # 3. AMD ROCm 7.2.x Host Driver Configuration
+    # ==========================================
+    # apt_key needs apt-key, which Ubuntu 26.04's apt no longer ships, and the
+    # old source line named a suite, "ubuntu", that the ROCm 7.2 repository does
+    # not have (it publishes jammy and noble only), so apt update failed.
+    # There is no 26.04 suite yet; noble is the one AMD builds for.
+    - name: Remove the legacy one-line ROCm source
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/rocm.list
+        state: absent
+
+    - name: Register the AMD ROCm 7.2 repository
+      ansible.builtin.deb822_repository:
+        name: rocm
+        types: [deb]
+        uris: https://repo.radeon.com/rocm/apt/7.2
+        suites: [noble]
+        components: [main]
+        architectures: [amd64]
+        signed_by: https://repo.radeon.com/rocm/rocm.gpg.key
+        state: present
+
+    # amdgpu-dkms is not in the ROCm repository (it lives in the separate
+    # amdgpu repository) and is not needed with the in-tree amdgpu driver of
+    # the 26.04 kernel. Removing it from this list does not uninstall it.
+    - name: Install ROCm SDK libraries
+      ansible.builtin.apt:
+        name:
+          - rocm-hip-sdk
+          - clinfo
+        state: present
+        update_cache: true
+
+    - name: Ensure Admin User is Registered in System Device Groups
+      ansible.builtin.user:
+        name: "{{ admin_user }}"
+        groups:
+          - video
+          - render
+        append: true
+
+    # ==========================================
+    # 4. Rootless Podman Configuration Redirect
+    # ==========================================
+    - name: Ensure User Containers Configuration Folder Exists
+      become: false
+      ansible.builtin.file:
+        path: "~/.config/containers"
+        state: directory
+        mode: '0755'
+
+    - name: Inject Rootless Podman Storage Redirection Profile
+      become: false
+      ansible.builtin.copy:
+        dest: "~/.config/containers/storage.conf"
+        content: |
+          [storage]
+          driver = "overlay"
+          runroot = "/run/user/1000"
+          graphroot = "/var/lib/containers/storage"
+        mode: '0644'
+
+    - name: Enable and Start Rootless Podman Systemd Socket
+      become: false
+      ansible.builtin.systemd:
+        name: podman.socket
+        scope: user
+        enabled: true
+        state: started
+
+    # ==========================================
+    # 5. Ollama Inference Engine Provisioning
+    # ==========================================
+    - name: Check if Ollama is Already Installed
+      ansible.builtin.stat:
+        path: /usr/local/bin/ollama
+      register: ollama_bin
+
+    # Ollama ships as tarballs (bin/ollama plus lib/ollama runners), with the
+    # ROCm runners in a second archive; the bare-binary URL this task used is
+    # not what the upstream installer downloads. Only runs on a fresh host.
+    - name: Download and Unpack Ollama with ROCm Runners
+      ansible.builtin.unarchive:
+        src: "{{ item }}"
+        dest: /usr/local
+        remote_src: true
+      loop:
+        - https://ollama.com/download/ollama-linux-amd64.tgz
+        - https://ollama.com/download/ollama-linux-amd64-rocm.tgz
+      when: not ollama_bin.stat.exists
+
+    - name: Create Unprivileged System User for Ollama
+      ansible.builtin.user:
+        name: ollama
+        system: true
+        shell: /usr/sbin/nologin
+        groups: render,video
+        append: true
+        create_home: false
+
+    - name: Create Ollama Models and Storage Directories with Proper Permissions
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: ollama
+        group: render
+        mode: '0770'
+      loop:
+        - /var/lib/ollama
+        - /var/lib/ollama/models
+
+    - name: Deploy Hardened systemd Service Unit for Ollama
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ollama.service
+        content: |
+          [Unit]
+          Description=Ollama Sovereign Local AI Inference Service
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          # Ollama reads its port from OLLAMA_HOST; OLLAMA_PORT is not one of
+          # its variables and was ignored.
+          Environment="OLLAMA_HOST=127.0.0.1:11434"
+          Environment="OLLAMA_MODELS=/var/lib/ollama/models"
+          Environment="OLLAMA_INTEL_GPU=0"
+          # DeviceAllow takes device nodes or classes. /dev/dri is a directory,
+          # which systemd skips, leaving the render nodes outside the allow
+          # list; char-drm covers /dev/dri/card* and /dev/dri/renderD*.
+          DeviceAllow=/dev/kfd rw
+          DeviceAllow=char-drm rw
+          ExecStart=/usr/local/bin/ollama serve
+          # D2 (open): root is coupled to the model store and AppArmor profile.
+          User=root
+          Group=render
+          Restart=always
+          RestartSec=3
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+      notify: Reload Systemd Daemon
+
+    # ==========================================
+    # 6. OpenClaw Background Service Installation
+    # ==========================================
+    # D1: the GitHub token no longer sits in this world-readable unit. systemd
+    # imports it from /etc/credstore/openclaw.github-token (root, 0600) into
+    # the service's private credentials directory; the service is told where
+    # with GITHUB_TOKEN_FILE. A path, not the secret, is in the environment.
+    # If OpenClaw only reads GITHUB_TOKEN, have its entry point read the file.
+    - name: Ensure the systemd Credential Store Exists
+      ansible.builtin.file:
+        path: /etc/credstore
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Deploy Hardened systemd Service Unit for OpenClaw
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/openclaw.service
+        content: |
+          [Unit]
+          Description=OpenClaw Autonomous Action Gateway
+          After=ollama.service
+          Wants=ollama.service
+
+          [Service]
+          Type=simple
+          WorkingDirectory=/var/lib/containers/openclaw
+          Environment="OPENCLAW_HOST=127.0.0.1"
+          # 1984, as in the Caddyfile. 1234 is LM Studio's port, which the next
+          # line points OpenClaw at; both cannot listen on it.
+          Environment="OPENCLAW_PORT=1984"
+          Environment="LLM_PROVIDER=lmstudio"
+          Environment="LLM_ENDPOINT=http://127.0.0.1:1234/v1"
+          # D1: provision with
+          #   sudo install -m 0600 -o root -g root /dev/stdin /etc/credstore/openclaw.github-token
+          # A missing credential is skipped, not fatal.
+          ImportCredential=openclaw.github-token
+          Environment="GITHUB_TOKEN_FILE=%d/openclaw.github-token"
+          ExecStart=/usr/bin/python3 /var/lib/containers/openclaw/main.py
+          User=sandbox
+          Group=sandbox
+          Restart=on-failure
+          RestartSec=5
+          PrivateTmp=true
+          # D3: strict makes the whole file system read-only for the service;
+          # only its state directory and the vault it writes notes into stay
+          # writable. "-" ignores a path that does not exist yet.
+          ProtectSystem=strict
+          ReadWritePaths=/var/lib/containers/openclaw -/srv/projects/second-brain
+          NoNewPrivileges=true
+          AppArmorProfile=openclaw
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+      notify: Reload Systemd Daemon
+
+    # ==========================================
+    # 7. AppArmor Containment Profiles
+    # ==========================================
+    - name: Write Kernel-Enforced AppArmor Profile for Ollama
+      ansible.builtin.copy:
+        dest: /etc/apparmor.d/usr.local.bin.ollama
+        content: |
+          #include <tunables/global>
+          /usr/local/bin/ollama {
+            #include <abstractions/base>
+            #include <abstractions/nameservice>
+
+            /usr/local/bin/ollama mix,
+            /lib/x86_64-linux-gnu/*.so* mr,
+            /usr/lib/x86_64-linux-gnu/*.so* mr,
+
+            deny /home/*/.ssh/** rw,
+            deny /home/*/.gnupg/** rw,
+            deny /srv/projects/second-brain/** rw,
+            deny /var/backups/** rw,
+
+            /var/lib/ollama/ r,
+            /var/lib/ollama/** rwk,
+            /tmp/ r,
+            /tmp/ollama* rwk,
+
+            /dev/kfd rw,
+            /dev/dri/* rw,
+            /sys/devices/** r,
+            /sys/class/** r,
+            network tcp,
+          }
+        mode: '0644'
+      notify: Reload AppArmor Profiles
+
+    # The OpenClaw profile is deployed from src/openclaw-apparmor-profile, the
+    # single copy. It used to be inlined here and had drifted from that file.
+    # The old profile was named /usr/bin/python3.openclaw, which the unit's
+    # AppArmorProfile= never matched; it is unloaded and removed.
+    - name: Check for the Legacy OpenClaw AppArmor Profile
+      ansible.builtin.stat:
+        path: /etc/apparmor.d/usr.bin.python3.openclaw
+      register: legacy_openclaw_profile
+
+    - name: Unload the Legacy OpenClaw AppArmor Profile
+      ansible.builtin.command:
+        cmd: apparmor_parser -R /etc/apparmor.d/usr.bin.python3.openclaw
+      register: legacy_unload
+      changed_when: legacy_unload.rc == 0
+      failed_when: false
+      when: legacy_openclaw_profile.stat.exists
+
+    - name: Remove the Legacy OpenClaw AppArmor Profile File
+      ansible.builtin.file:
+        path: /etc/apparmor.d/usr.bin.python3.openclaw
+        state: absent
+
+    - name: Deploy the OpenClaw AppArmor Profile
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../openclaw-apparmor-profile/openclaw-apparmor-profile"
+        dest: /etc/apparmor.d/openclaw
+        owner: root
+        group: root
+        mode: '0644'
+        validate: apparmor_parser -Q -K %s
+      notify: Reload AppArmor Profiles
+
+    # ==========================================
+    # 8. Administrative Automation Cron Scripts
+    # ==========================================
+    - name: Install System Temperature and Fan Control Script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/ai-power-control
+        content: |
+          #!/bin/bash
+          set -e
+          if [[ $EUID -ne 0 ]]; then
+             echo "Error: Must run as root (sudo)."
+             exit 1
+          fi
+          case "$1" in
+              quiet)
+                  rocm-smi --setpoweroverdrive 290 --device 0
+                  rocm-smi --setfanmode manual --device 0
+                  rocm-smi --setfanspeed 115 --device 0
+                  ;;
+              perf)
+                  rocm-smi --setpoweroverdrive 355 --device 0
+                  rocm-smi --setfanmode auto --device 0
+                  ;;
+              monitor)
+                  watch -n 1 "rocm-smi --showtemp --showpower --showclocks"
+                  ;;
+              *)
+                  echo "Usage: ai-power-control {quiet|perf|monitor}"
+                  exit 1
+                  ;;
+          esac
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Install Database State Backup Daemon Script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/ai-state-backup
+        content: |
+          #!/bin/bash
+          set -euo pipefail
+          BACKUP_DIR="/var/backups/ai_state_backups"
+          RETENTION_DAYS=7
+          TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+          ANYTHINGLLM_DB="/var/lib/containers/anythingllm/anythingllm.db"
+
+          if [ ! -d "/var/backups" ]; then
+              echo "[ERROR] /var/backups drives not available."
+              exit 1
+          fi
+          mkdir -p "${BACKUP_DIR}"
+
+          backup_sqlite() {
+              local db_path="$1"
+              local label="$2"
+              local dest_file="${BACKUP_DIR}/${label}_backup_${TIMESTAMP}.sqlite"
+              if [ -f "${db_path}" ]; then
+                  sqlite3 "${db_path}" ".backup '${dest_file}'"
+                  gzip -f "${dest_file}"
+              fi
+          }
+          backup_sqlite "${ANYTHINGLLM_DB}" "anythingllm"
+          find "${BACKUP_DIR}" -type f -name "*.sqlite.gz" -mtime +${RETENTION_DAYS} -delete
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Schedule Midnight Database Backups Cron Job
+      ansible.builtin.cron:
+        name: "Midnight SQLite state backups and rotation"
+        minute: "0"
+        hour: "0"
+        job: "/usr/local/bin/ai-state-backup >> /var/log/ai-state-backup.log 2>&1"
+
+    - name: Install User-Space Obsidian Git Sync Daemon Script
+      ansible.builtin.copy:
+        dest: /usr/local/bin/ai-obsidian-sync
+        content: |
+          #!/bin/bash
+          set -euo pipefail
+          VAULT_DIR="/srv/projects/second-brain"
+          TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
+
+          if [ ! -d "${VAULT_DIR}" ]; then exit 1; fi
+          cd "${VAULT_DIR}"
+
+          if [ ! -d ".git" ]; then
+              git init
+              git branch -M main
+              echo -e ".obsidian/workspace*\n.obsidian/plugins/\n.trash/" > .gitignore
+              git add .gitignore
+              git commit -m "System Init: Establishing baseline knowledge tracking"
+          fi
+
+          if [ -n "$(git status --porcelain)" ]; then
+              git add -A
+              git commit -m "Automated Backup: Workstation sync at ${TIMESTAMP}"
+              if git remote | grep -q "origin"; then
+                  git push -q origin main
+              fi
+          fi
+        owner: root
+        group: root
+        mode: '0755'
+
+    # The cron line appends to this log; with the directory missing the
+    # redirection fails and the job never runs.
+    - name: Ensure the Obsidian Sync Log Directory Exists
+      become: false
+      ansible.builtin.file:
+        path: "~/.local/share"
+        state: directory
+        mode: '0700'
+
+    - name: Schedule Half-Hour Obsidian Git Sync loop
+      ansible.builtin.cron:
+        name: "Obsidian Git-Vault Synchronizer"
+        minute: "*/30"
+        job: "/usr/local/bin/ai-obsidian-sync >> /home/{{ admin_user }}/.local/share/ai-obsidian-sync.log 2>&1"
+        user: "{{ admin_user }}"
+
+    # ==========================================
+    # 9. Master Initialization Orchestration
+    # ==========================================
+    # Deployed from src/workstation-init, the single copy. The inline version
+    # that used to be here had drifted: it started podman-compose as root
+    # against a compose file that does not exist, and ignored every failure.
+    - name: Deploy Master Workstation Initialization Script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../workstation-init/workstation-init.sh"
+        dest: /usr/local/bin/workstation-init.sh
+        owner: root
+        group: root
+        mode: '0755'
+
+    # Site settings for the script. Created once, never overwritten: the
+    # container stack stays off until STACK_USER and COMPOSE_FILE are set here.
+    - name: Seed workstation-init Site Settings
+      ansible.builtin.copy:
+        dest: /etc/default/workstation-init
+        force: false
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Read by /usr/local/bin/workstation-init.sh at boot.
+          # STACK_USER={{ admin_user }}
+          # COMPOSE_FILE="/srv/projects/second-brain/Sovereign AI Workstation/src/compose/sovereign-stack.yml"
+          # COMPOSE_ENV_FILE=/home/{{ admin_user }}/.config/sovereign-stack/env
+          # STEP_CA_HEALTH_URL=https://ca.sovereign.local/health
+          # REQUIRED_MOUNTS="/srv/projects /srv/corpora /var/backups /var/lib/containers"
+          # OPTIONAL_MOUNTS="/srv/datalake /var/lib/lancedb"
+
+    - name: Deploy Systemd Orchestration Service Unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/workstation-init.service
+        content: |
+          [Unit]
+          Description=Sovereign AI Workstation Storage Validation and Service Orchestration
+          After=network.target local-fs.target
+          Wants=step-ca.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/bin/workstation-init.sh
+          StandardOutput=journal+console
+          StandardError=journal+console
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+      notify: Reload Systemd Daemon
+
+    - name: Enable Master Orchestration Service on System Boot
+      ansible.builtin.systemd:
+        name: workstation-init.service
+        enabled: true
+
+  handlers:
+    - name: Reload Systemd Daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Reload AppArmor Profiles
+      ansible.builtin.command:
+        cmd: apparmor_parser -r /etc/apparmor.d/usr.local.bin.ollama /etc/apparmor.d/openclaw
+      changed_when: true

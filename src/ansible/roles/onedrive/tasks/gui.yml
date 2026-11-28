@@ -1,0 +1,62 @@
+---
+- name: Install FUSE 2 for the AppImage runtime
+  ansible.builtin.apt:
+    name: "{{ onedrivegui_fuse_package }}"
+    state: present
+
+- name: Create the OneDriveGUI directory
+  ansible.builtin.file:
+    path: "{{ onedrivegui_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  register: onedrivegui_dir_task
+
+- name: Install the pinned OneDriveGUI AppImage
+  # Root-owned and not writable by operator: the GUI runs as operator and must
+  # not be able to replace its own binary.
+  ansible.builtin.get_url:
+    url: "{{ onedrivegui_url }}"
+    dest: "{{ onedrivegui_appimage }}"
+    checksum: "sha256:{{ onedrivegui_sha256 }}"
+    owner: root
+    group: root
+    mode: "0755"
+  # get_url cannot plan a download into a directory a dry run has not created;
+  # the directory task above already reports the pending change.
+  when: not (ansible_check_mode and onedrivegui_dir_task is changed)
+
+- name: Put OneDriveGUI on PATH
+  ansible.builtin.file:
+    src: "{{ onedrivegui_appimage }}"
+    dest: /usr/local/bin/OneDriveGUI
+    state: link
+    force: true   # the target does not exist yet in a dry run
+
+- name: Install the icon
+  ansible.builtin.copy:
+    src: OneDriveGUI.png
+    dest: /usr/share/pixmaps/OneDriveGUI.png
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the local applications directory
+  # Not shipped on Kubuntu; template refuses a missing parent.
+  ansible.builtin.file:
+    path: /usr/local/share/applications
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  register: onedrivegui_apps_dir
+
+- name: Add OneDriveGUI to the application menu
+  ansible.builtin.template:
+    src: OneDriveGUI.desktop.j2
+    dest: /usr/local/share/applications/OneDriveGUI.desktop
+    owner: root
+    group: root
+    mode: "0644"
+  when: not (ansible_check_mode and onedrivegui_apps_dir is changed)

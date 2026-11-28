@@ -1,0 +1,27 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Rendered by roles/automation. Caps come from host_vars/quantum.yml and are
+# asserted against power1_cap_min/max ({{ gpu_power_cap_min_w }}-{{ gpu_power_cap_max_w }} W).
+set -euo pipefail
+if [[ $EUID -ne 0 ]]; then
+    echo "Error: must run as root." >&2
+    exit 1
+fi
+case "${1:-}" in
+    quiet)
+        rocm-smi --setpoweroverdrive {{ power_quiet_w }} --device 0
+        rocm-smi --setfanmode manual --device 0
+        rocm-smi --setfanspeed {{ power_quiet_fan_pct }} --device 0
+        ;;
+    perf)
+        rocm-smi --setpoweroverdrive {{ power_perf_w }} --device 0
+        rocm-smi --setfanmode auto --device 0
+        ;;
+    monitor)
+        watch -n 1 "rocm-smi --showtemp --showpower --showclocks --showmemuse"
+        ;;
+    *)
+        echo "Usage: ai-power-control {quiet|perf|monitor}" >&2
+        exit 1
+        ;;
+esac

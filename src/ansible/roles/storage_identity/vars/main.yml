@@ -1,0 +1,82 @@
+---
+storage_backup_dir: "/var/backups/pre-storage-groups-{{ ansible_date_time.date }}"
+storage_target_mounts: >-
+  {{ (['/srv/projects'] if apply_projects | bool else [])
+     + (['/srv/corpora'] if apply_corpora | bool else []) }}
+
+# ==============================================================================
+# The whole of /etc/fstab, as data. This replaces src/fstab/fstab.proposed.
+# ==============================================================================
+# fstab.proposed was a text template needing a render step to swap @ROOT_UUID@
+# and @EFI_UUID@ before install. Here every entry is a row, and
+# ansible.posix.mount edits one entry at a time, so nothing rewrites a line this
+# role does not manage. `managed: false` means the row is DECLARED but not
+# enforced — the data is the source of truth, applying it is opt-in.
+#
+# Corrections to fstab.proposed, which was written 2026-09-21:
+#   - lancedb was "awaiting hardware, 256 GB". The drive is installed since
+#     2026-09-27: nvme2n1p1, ext4, 250 GB, 228.2 GiB mounted.
+#   - backups was "Toshiba 1 TB HDD". That disk is gone; it is a WDC WD5002AALX
+#     at 457 GiB, which halves the backup target (H6).
+#   - Projects and Corpora were uid=1000,gid=1000,dmask=022,fmask=133 — owner
+#     write only. The quantum group replaces that; see the defaults.
+#   - windows_names is KEPT from the proposal and is an improvement the live
+#     host lacks: it refuses names Windows cannot open (: ? * " < > | \ and a
+#     trailing dot or space), which otherwise produce files Windows cannot read
+#     on a volume both systems write.
+#   - Pass 0 on every ntfs3 volume: there is no usable Linux fsck for NTFS.
+#     Repair is chkdsk from Windows.
+storage_fstab_entries:
+  # --- ext4, safe to manage -----------------------------------------------
+  - {path: /srv/datalake, src: "LABEL=datalake", fstype: ext4, managed: true,
+     opts: "rw,noatime,commit=60,nofail,x-systemd.device-timeout={{ storage_device_timeout }}",
+     dump: "0", passno: "2"}
+  - {path: /var/lib/containers, src: "LABEL=containers", fstype: ext4, managed: true,
+     opts: "rw,noatime,nofail,x-systemd.device-timeout={{ storage_device_timeout }}",
+     dump: "0", passno: "2"}
+  - {path: /var/lib/lancedb, src: "LABEL=lancedb", fstype: ext4,
+     managed: "{{ fix_fstab_defects }}",
+     opts: "rw,noatime,nofail,x-systemd.device-timeout={{ storage_device_timeout }}",
+     dump: "0", passno: "2"}
+  - {path: /var/backups, src: "LABEL=backups", fstype: ext4,
+     managed: "{{ fix_fstab_defects }}",
+     opts: "rw,noatime,nofail,x-systemd.device-timeout={{ storage_device_timeout }}",
+     dump: "0", passno: "2"}
+  # /tmp is owned by roles/tmp_tmpfs since 2026-10-21 (H5). Do not add it back
+  # here: two owners of one fstab line is how a fix gets silently reverted.
+  # --- ntfs3, shared with Windows -----------------------------------------
+  - {path: /srv/projects, src: "LABEL=Projects", fstype: ntfs3,
+     managed: "{{ apply_projects }}",
+     opts: "rw,noatime,uid={{ admin_uid }},gid={{ quantum_gid }},dmask={{ shared_dmask }},fmask={{ shared_fmask }}{{ ',noexec' if projects_noexec | bool else '' }},windows_names,nofail,x-systemd.device-timeout={{ storage_device_timeout }}",
+     dump: "0", passno: "0"}
+  - {path: /srv/corpora, src: "LABEL=Corpora", fstype: ntfs3,
+     managed: "{{ apply_corpora }}",
+     opts: "rw,noatime,noexec,uid={{ admin_uid }},gid={{ quantum_gid }},dmask={{ shared_dmask }},fmask={{ shared_fmask }},windows_names,nofail,x-systemd.device-timeout={{ storage_device_timeout }}",
+     dump: "0", passno: "0"}
+  # --- declared, NOT enforced ---------------------------------------------
+  # Root and the ESP. Addressed by UUID from live facts rather than the
+  # @ROOT_UUID@ placeholders the proposal needed a render step to fill.
+  # Never enforced by default: the ESP is shared with Windows, which boots
+  # through it (efibootmgr, 27 Sep), and this is bootloader-adjacent.
+  - {path: /, src: "UUID={{ _root_uuid }}", fstype: ext4, managed: false,
+     opts: "rw,noatime,discard,errors=remount-ro", dump: "0", passno: "1"}
+  - {path: /boot/efi, src: "UUID={{ _efi_uuid }}", fstype: vfat, managed: false,
+     opts: "fmask=0077,dmask=0077", dump: "0", passno: "1"}
+  # Swap is active and correct (pri=10). Declared for completeness only.
+  - {path: none, src: "LABEL=swap", fstype: swap, managed: false,
+     opts: "sw,pri=10,nofail,x-systemd.device-timeout={{ storage_device_timeout }}",
+     dump: "0", passno: "0"}
+  # UNRESOLVED CONFLICT, left unenforced deliberately. The design says
+  # noauto,ro. The live host is rw. fstab.proposed kept umask=022 with execute
+  # bits because Proton runs the Steam library from this disk (Ch 4 §5). Pick
+  # one and record why before setting managed: true.
+  - {path: /media/windows, src: "LABEL=Windows", fstype: ntfs3, managed: false,
+     opts: "rw,noatime,uid={{ admin_uid }},gid={{ admin_uid }},umask=022,windows_names,nofail,x-systemd.device-timeout={{ storage_device_timeout }}",
+     dump: "0", passno: "0"}
+
+_root_uuid: >-
+  {{ ansible_facts.mounts | selectattr('mount', 'equalto', '/')
+     | map(attribute='uuid') | first | default('UNKNOWN') }}
+_efi_uuid: >-
+  {{ ansible_facts.mounts | selectattr('mount', 'equalto', '/boot/efi')
+     | map(attribute='uuid') | first | default('UNKNOWN') }}

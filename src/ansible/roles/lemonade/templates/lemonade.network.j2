@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+# No egress for Lemonade (invariant 1; see roles/lemonade/defaults).
+[Network]
+NetworkName={{ lemonade_network }}
+Internal=true

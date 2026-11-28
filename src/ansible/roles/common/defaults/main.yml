@@ -1,0 +1,13 @@
+---
+common_packages:
+  [curl, git, sqlite3, gnupg, wget, python3, python3-pip, python3-venv,
+   python3-debian, apparmor, apparmor-utils, podman, podman-compose, uidmap,
+   psmisc, jq, xfsprogs]   # xfsprogs: /srv/corpora and /var/backups are XFS (18 Oct)
+
+# Mount points whose ownership this role sets. Since 18 Oct every volume is a
+# Linux file system on LUKS (ext4; XFS for /var/backups and /srv/corpora), so
+# none of the old ntfs3 limits apply. /var/backups is XFS on the WD5002AALX.
+common_directories:
+  - {path: /var/backups,        owner: root, group: root, mode: "0700"}
+  - {path: /var/lib/containers, owner: root, group: root, mode: "0775"}
+  - {path: /var/lib/lancedb,    owner: "{{ admin_user }}", group: "{{ admin_user }}", mode: "0775"}

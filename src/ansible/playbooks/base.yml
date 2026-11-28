@@ -1,0 +1,11 @@
+---
+# The base platform: packages, ext4 directories, rootless Podman.
+# Safe to converge. It touches no boundary service and no fstab entry.
+# ROCm moved to playbooks/rocm.yml on 2026-10-04: it now installs per AMD's
+# quick-start, can change the ROCm version, and enforces AppArmor profiles —
+# all guarded.
+- name: Base platform
+  hosts: quantum
+  roles:
+    - {role: common,          tags: [common, base]}
+    - {role: podman_rootless, tags: [podman, base]}

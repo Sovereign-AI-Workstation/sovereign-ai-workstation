@@ -1,0 +1,109 @@
+---
+# Everything here belongs to admin_user and is written without escalation.
+
+- name: Create the client and GUI config directories
+  become: false
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ onedrive_home }}/.config/onedrive"
+    - "{{ onedrive_home }}/.config/onedrive/accounts"
+    - "{{ onedrive_home }}/.config/onedrive-gui"
+    - "{{ onedrive_home }}/.local/state/onedrive-gui"
+
+- name: Create one config directory per profile
+  become: false
+  ansible.builtin.file:
+    path: "{{ onedrive_home }}/.config/onedrive/accounts/{{ item.name }}"
+    state: directory
+    mode: "0700"
+  loop: "{{ onedrive_profiles_resolved }}"
+  loop_control: {label: "{{ item.name }}"}
+
+- name: Create the sync directories
+  become: false
+  ansible.builtin.file:
+    path: "{{ item.sync_dir_abs }}"
+    state: directory
+    mode: "0700"
+  loop: "{{ onedrive_profiles_resolved }}"
+  loop_control: {label: "{{ item.sync_dir_abs }}"}
+
+- name: Seed each profile's client config (never overwritten)
+  become: false
+  ansible.builtin.template:
+    src: onedrive-config.j2
+    dest: "{{ onedrive_home }}/.config/onedrive/accounts/{{ item.name }}/config"
+    mode: "0600"
+    force: false
+  loop: "{{ onedrive_profiles_resolved }}"
+  loop_control: {label: "{{ item.name }}"}
+
+- name: Register each profile with OneDriveGUI (config file)
+  become: false
+  community.general.ini_file:
+    path: "{{ onedrive_home }}/.config/onedrive-gui/profiles"
+    section: "{{ item.name }}"
+    option: config_file
+    value: "{{ onedrive_home }}/.config/onedrive/accounts/{{ item.name }}/config"
+    mode: "0600"
+  loop: "{{ onedrive_profiles_resolved }}"
+  loop_control: {label: "{{ item.name }}"}
+
+- name: Register each profile with OneDriveGUI (auto-sync)
+  become: false
+  community.general.ini_file:
+    path: "{{ onedrive_home }}/.config/onedrive-gui/profiles"
+    section: "{{ item.name }}"
+    option: auto_sync
+    value: "{{ (item.auto_sync | default(false) | bool) | string }}"
+    mode: "0600"
+  loop: "{{ onedrive_profiles_resolved }}"
+  loop_control: {label: "{{ item.name }}"}
+
+- name: Set the GUI settings Ansible owns
+  # The GUI rewrites this file on save but keeps keys it did not change. Values
+  # changed in the GUI for these keys are reset by the next run.
+  become: false
+  community.general.ini_file:
+    path: "{{ onedrive_home }}/.config/onedrive-gui/gui_settings"
+    section: SETTINGS
+    option: "{{ item.key }}"
+    value: "{{ item.value }}"
+    mode: "0600"
+  loop: "{{ onedrivegui_settings | dict2items }}"
+  vars:
+    onedrivegui_settings:
+      client_bin_path: /usr/bin/onedrive
+      start_minimized: "{{ onedrivegui_start_minimized | bool | string }}"
+      autostart_enabled: "{{ onedrivegui_autostart | bool | string }}"
+      debug_level: "{{ onedrivegui_debug_level }}"
+      # Default is /tmp/onedrive-gui/, a predictable name in a shared directory.
+      log_file: "{{ onedrive_home }}/.local/state/onedrive-gui/onedrive-gui.log"
+  loop_control: {label: "{{ item.key }}"}
+
+- name: Create the autostart directory
+  become: false
+  ansible.builtin.file:
+    path: "{{ onedrive_home }}/.config/autostart"
+    state: directory
+    mode: "0755"
+  when: onedrivegui_autostart | bool
+
+- name: Start OneDriveGUI at login
+  # Same content the GUI itself writes, so the two never fight over the file.
+  become: false
+  ansible.builtin.template:
+    src: OneDriveGUI.desktop.j2
+    dest: "{{ onedrive_home }}/.config/autostart/OneDriveGUI.desktop"
+    mode: "0644"
+  when: onedrivegui_autostart | bool
+
+- name: Do not start OneDriveGUI at login
+  become: false
+  ansible.builtin.file:
+    path: "{{ onedrive_home }}/.config/autostart/OneDriveGUI.desktop"
+    state: absent
+  when: not (onedrivegui_autostart | bool)

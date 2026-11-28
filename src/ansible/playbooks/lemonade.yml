@@ -1,0 +1,16 @@
+---
+# Lemonade Server, image generation only (sd-cpp), as a rootless Quadlet for
+# admin_user: 127.0.0.1:13305, Internal=true network (no egress after the
+# warm-up), offline, no cloud providers. NOT part of `make`; run on demand:
+#
+#   make plan-lemonade     dry run
+#   make lemonade          guarded: shows the diff and asks
+#
+# Free VRAM first if Ollama holds a model: `ollama stop <model>` (the play refuses
+# otherwise). No Caddy site block and no hostname: no auth, loopback only
+# (invariant 5 applies, as for ComfyUI).
+# Status: UNTESTED on quantum.
+- name: Lemonade (image generation)
+  hosts: quantum
+  roles:
+    - {role: lemonade, tags: [lemonade]}

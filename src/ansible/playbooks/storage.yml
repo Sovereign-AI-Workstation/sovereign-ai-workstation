@@ -1,0 +1,14 @@
+---
+# Guarded: edits /etc/fstab and service identity. Never part of site.yml.
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/storage.yml -e confirm_apply=true
+#   ansible-playbook playbooks/storage.yml -e confirm_apply=true -e apply_projects=false
+#
+# /srv/corpora is the canary: nothing holds it, so it can take a real
+# umount/mount cycle. /srv/projects is held by ~26 processes and needs a reboot.
+- name: Shared-access identity and mount options for the /srv volumes
+  hosts: quantum
+  roles:
+    - role: storage_identity
+      tags: [storage]

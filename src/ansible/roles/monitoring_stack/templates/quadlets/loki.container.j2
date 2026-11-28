@@ -1,0 +1,13 @@
+{% set c = monitoring_stack_containers | selectattr('name', 'equalto', 'loki') | first %}
+{% include 'quadlets/_head.j2' %}
+ReadOnly=true
+Volume={{ monitoring_stack_config | expanduser }}/loki:/etc/loki:ro
+Volume={{ monitoring_stack_data }}/loki:/loki
+Exec=-config.file=/etc/loki/loki.yaml
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,30 @@
+---
+- name: Pre-flight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [preflight]
+
+- name: Retire OpenRGB
+  ansible.builtin.import_tasks: openrgb.yml
+  when: openlinkhub_retire_openrgb | bool
+  tags: [openrgb]
+
+- name: Install
+  ansible.builtin.import_tasks: install.yml
+  tags: [install]
+
+- name: Configure
+  ansible.builtin.import_tasks: config.yml
+  when: openlinkhub_manage_config | bool
+  tags: [config]
+
+- name: Service
+  ansible.builtin.import_tasks: service.yml
+  tags: [service]
+
+- name: Verify
+  ansible.builtin.import_tasks: verify.yml
+  tags: [verify]
+
+- name: Report
+  ansible.builtin.import_tasks: report.yml
+  tags: [report]

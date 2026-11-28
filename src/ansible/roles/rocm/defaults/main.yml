@@ -1,0 +1,80 @@
+---
+# ==============================================================================
+# GPU driver, Mesa and ROCm on quantum, the way AMD documents it for Ubuntu
+# 26.04 (rocm.docs.amd.com/en/latest/install/rocm.html, "Radeon / graphics /
+# amdgpu-install" path, chosen 2026-10-04):
+#
+#   wget .../amdgpu-install/31.50/ubuntu/resolute/amdgpu-install_31.50.315000-1_all.deb
+#   apt install ./amdgpu-install_31.50.315000-1_all.deb
+#   amdgpu-install --usecase=rocm,graphics --gfxversion=all
+#
+# amdgpu-install 31.50 configures three repositories (all signed by
+# /etc/apt/keyrings/rocm.gpg, pinned at 600):
+#   repo.radeon.com/amdgpu/31.50/ubuntu      resolute  amdgpu-dkms 7.1.3
+#   repo.radeon.com/graphics/26.14/ubuntu    resolute  Mesa 26.1.3 (amdgpu-lib)
+#   repo.radeon.com/rocmradeon/apt/26.14     resolute  ROCm 10.0.0~pre4 (amdrocm)
+#
+# History: this role's 3 Oct version deleted amdgpu-install's rocm.list and
+# added AMD's 7.2 noble repo plus 7 packages on top, which is why the 16 Sep
+# ROCm 10 install had no repository left. A clean reinstall undoes that.
+# ==============================================================================
+
+rocm_driver_release: "31.50"        # amdgpu-install / amdgpu-dkms
+rocm_radeon_release: "26.14"        # graphics + rocmradeon repositories
+rocm_driver_install_url: https://repo.radeon.com/amdgpu-install/31.50/ubuntu/resolute/amdgpu-install_31.50.315000-1_all.deb
+# Pinned in host_vars.
+rocm_driver_install_sha256: ""
+
+# The quick-start's arguments, verbatim.
+rocm_usecases: [rocm, graphics]
+rocm_gfxversion: all                # 25 GPU targets; gfx1100 would be ~1/25 of the libraries
+# Kernel driver. false (2026-10-17): the in-tree amdgpu, amdgpu-install runs with
+# --no-dkms, and an installed amdgpu-dkms is purged (guarded step, reboot).
+# Why: with amdgpu-dkms 7.1.3 on kernel 7.0 games under Proton reached ~30 fps
+# at 50 % gfx engine time (Automation/amdgpu-in-tree-change-record.md). Ollama
+# uses its bundled ROCm 7.2.1 against the in-tree KFD either way. Deliberately
+# NOT part of rocm_declared: changing it must not trigger a full purge+reinstall.
+rocm_dkms: false
+# What those use cases install (amdgpu-install 31.50, BASE/USECASE_*_PACKAGES).
+# Used to decide whether amdgpu-install has to run at all.
+rocm_marker_packages_base: [amdrocm, amdrocm-opencl, amdgpu-lib, amdgpu-lib32]
+rocm_marker_packages: "{{ (['amdgpu-dkms'] if rocm_dkms | bool else []) + rocm_marker_packages_base }}"
+
+# Headers meta package, so every future kernel gets headers (and, with
+# rocm_dkms, DKMS builds amdgpu for it before you reboot into it).
+rocm_extra_packages: [linux-headers-generic, acl]
+
+# ROCm 10 lives under /opt/rocm/core-10.0, reached via /opt/rocm/core-10
+# (an update-alternatives link).
+rocm_major: "10"
+
+rocm_device_groups: [render, video]
+
+# GUARDED. Purge every AMD GPU/ROCm package and repository this host has
+# (amdgpu-uninstall --rocmrelease=all, the 7.2 noble leftovers, rocm.sources,
+# amdgpu-install itself), then reinstall as declared above. Runs only when the
+# declared install differs from the one recorded in rocm_state_file, so a
+# converged host is never reinstalled. The Makefile passes true; its prompt
+# after the dry run is the decision.
+rocm_clean_reinstall: false
+rocm_state_file: /var/lib/sovereign-rocm/installed
+# Ansible shows a command's output only when it ends, and a purge or install
+# of every amdrocm target runs for many minutes. Both write here as they go:
+#   tail -f /var/log/sovereign-rocm.log
+rocm_log: /var/log/sovereign-rocm.log
+# DKMS builds amdgpu once per installed kernel with -j<all cores>; that pushed
+# the user slice past systemd-oomd's limit on 2026-10-04. A third of the cores.
+rocm_dkms_parallel_jobs: "{{ [ansible_processor_nproc // 3, 1] | max }}"
+
+# --- AppArmor -----------------------------------------------------------------
+rocm_apparmor_complain: false
+rocm_device_tools: [rocminfo, rocm_agent_enumerator, rocm-smi, amd-smi]
+rocm_sysfs_write_tools: [rocm-smi, amd-smi]
+rocm_path_tools: [rocminfo, rocm_agent_enumerator, rocm-smi, amd-smi, hipcc, hipconfig]
+rocm_toolchain_rw_paths:
+  - "owner @{HOME}/**"
+  - "/srv/projects/**"
+  - "/srv/datalake/**"
+  - "owner /tmp/**"
+  - "owner /dev/shm/**"
+rocm_toolchain_exec_user_binaries: true

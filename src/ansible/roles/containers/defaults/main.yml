@@ -1,0 +1,16 @@
+---
+# SUPERSEDED 2026-10-05 by roles/boundary (Quadlets under sovereign-boundary.target).
+# Not referenced by any playbook or the Makefile. Kept as the rollback path until
+# the Quadlet migration is verified on quantum; delete it then.
+compose_file: compose/sovereign-stack.yml
+# Outside the vault, deliberately: the vault is git-synced and /srv/projects is
+# ntfs3 whose fmask makes every file readable by every local user regardless of
+# chmod. This file holds DATABUNKER_MASTERKEY. Invariant 4.
+compose_env_file: "~{{ admin_user }}/.config/sovereign-stack/env"
+compose_credentials_dir: "~{{ admin_user }}/.config/sovereign-stack/credentials"
+# false by default. Bringing the stack up restarts the gateway and llm-hasher,
+# which are boundary services, and they must be rebuilt together — the streaming
+# window needs the hasher's partial detokenize mode.
+containers_stack_up: false
+# Upper bound for `podman-compose up` (seconds), first pull and build included.
+containers_up_timeout: 1800

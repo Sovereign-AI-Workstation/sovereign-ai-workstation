@@ -1,0 +1,79 @@
+---
+- name: Create the storage directory
+  ansible.builtin.file:
+    path: "{{ anythingllm_data }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+
+- name: Require the LanceDB disk to be mounted
+  # Without it the vectors would land on the root disk under the mountpoint
+  # and be shadowed at the next mount.
+  ansible.builtin.assert:
+    that: ansible_mounts | selectattr('mount', 'equalto', anythingllm_vectors | dirname) | list | length == 1
+    fail_msg: "{{ anythingllm_vectors | dirname }} is not mounted; refusing to put the vectors on the root disk."
+    quiet: true
+
+- name: Create the vector directory on the LanceDB disk
+  ansible.builtin.file:
+    path: "{{ anythingllm_vectors }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+
+- name: Generate the secrets file once
+  # AUTH_TOKEN (the login password) and JWT_SECRET switch on single-user auth;
+  # without both, AnythingLLM serves everything unauthenticated. SIG_KEY and
+  # SIG_SALT encrypt stored provider settings. Never printed or registered.
+  become: false
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      umask 077
+      r() { head -c "$1" /dev/urandom | base64 -w0 | tr -d '/+=' ; }
+      {
+        echo "AUTH_TOKEN='$(r 24)'"
+        echo "JWT_SECRET='$(r 48)'"
+        echo "SIG_KEY='$(r 48)'"
+        echo "SIG_SALT='$(r 48)'"
+      } > "{{ anythingllm_env_file | expanduser }}"
+    executable: /bin/bash
+    creates: "{{ anythingllm_env_file | expanduser }}"
+
+- name: Deploy the AnythingLLM Quadlets
+  become: false
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "~/.config/containers/systemd/{{ item }}"
+    mode: "0644"
+  loop: [anythingllm.pod, anythingllm.container]
+  notify: [Reload user systemd for AnythingLLM, Restart AnythingLLM]
+
+- name: Apply unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Start AnythingLLM
+  become: false
+  ansible.builtin.systemd_service:
+    name: anythingllm-pod.service
+    scope: user
+    state: started
+  when: not ansible_check_mode
+
+- name: Wait for AnythingLLM on loopback
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.anythingllm }}/api/ping"
+    use_proxy: false
+  register: anythingllm_health
+  retries: 60
+  delay: 5
+  until: anythingllm_health.status == 200
+  when: not ansible_check_mode
+
+- name: Assert the published port is loopback-only (invariant 3)
+  ansible.builtin.include_tasks: "{{ role_path }}/../apps_base/tasks/assert_loopback.yml"
+  vars:
+    apps_port: "{{ ports.anythingllm }}"
+  when: not ansible_check_mode

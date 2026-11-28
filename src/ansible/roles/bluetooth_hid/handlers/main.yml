@@ -1,0 +1,18 @@
+---
+- name: Reload udev rules
+  ansible.builtin.command: udevadm control --reload
+  changed_when: true
+  listen: udev-reload
+
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  listen: systemd-reload
+
+# Drops the keyboard for a moment. Disable with -e bt_hid_restart_bluetooth=false.
+- name: Restart bluetooth
+  ansible.builtin.systemd_service:
+    name: bluetooth.service
+    state: restarted
+  when: bt_hid_restart_bluetooth | bool
+  listen: restart-bluetooth

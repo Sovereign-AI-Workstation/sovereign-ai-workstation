@@ -1,0 +1,10 @@
+---
+- name: Reload systemd for hermes
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Reload hermes fence
+  ansible.builtin.systemd_service:
+    name: hermes-fence.service
+    state: restarted
+  when: not ansible_check_mode

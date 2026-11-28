@@ -1,0 +1,129 @@
+---
+# As root, outside the fence (install-time egress: GitHub + PyPI, decision
+# 2026-10-15). Result: root-owned, read-only to hermes. `hermes update` cannot
+# write here; updates are a new pin + `make hermes`.
+- name: Install
+  vars:
+    _c12: "{{ hermes_commit[:12] }}"
+    _src: "{{ hermes_prefix }}/src-{{ hermes_commit[:12] }}"
+    _venv: "{{ hermes_prefix }}/venv-{{ hermes_commit[:12] }}"
+    _uv: "{{ hermes_prefix }}/uv-{{ hermes_uv_version }}/uv"
+  block:
+    - name: System tools the agent uses (Ubuntu archive, already a host dependency)
+      ansible.builtin.apt: {name: [git, ripgrep, curl, ca-certificates], state: present}
+
+    - name: Layout
+      ansible.builtin.file: {path: "{{ item }}", state: directory, owner: root, group: root, mode: "0755"}
+      loop: ["{{ hermes_prefix }}", "{{ hermes_prefix }}/uv-{{ hermes_uv_version }}", "{{ hermes_prefix }}/python", "{{ hermes_cache }}"]
+
+    # A dry run creates no directories, so on a first plan the download, clone
+    # and permission check have nowhere to go (2026-10-15: get_url failed with
+    # "Destination /var/cache/hermes does not exist"). Skip and report instead.
+    - name: Does the layout exist yet
+      ansible.builtin.stat: {path: "{{ hermes_cache }}"}
+      register: hermes_layout
+      check_mode: false
+
+    - name: Note whether the install can be evaluated
+      ansible.builtin.set_fact:
+        hermes_install_pending: "{{ ansible_check_mode and not hermes_layout.stat.exists }}"
+
+    - name: Report the first-run install plan (dry run)
+      ansible.builtin.debug:
+        msg: >-
+          First run: uv {{ hermes_uv_version }} would be downloaded (sha256-pinned), Hermes cloned at
+          {{ hermes_commit[:12] }} and the venv built from uv.lock. Not evaluated in this dry run.
+      when: hermes_install_pending | bool
+
+    - name: Download uv {{ hermes_uv_version }} (GitHub release, sha256-pinned)
+      ansible.builtin.get_url:
+        url: "https://github.com/astral-sh/uv/releases/download/{{ hermes_uv_version }}/uv-x86_64-unknown-linux-gnu.tar.gz"
+        dest: "{{ hermes_cache }}/uv-{{ hermes_uv_version }}.tar.gz"
+        checksum: "sha256:{{ hermes_uv_sha256 }}"
+        mode: "0644"
+      when: not hermes_install_pending | bool
+
+    - name: Unpack uv
+      ansible.builtin.unarchive:
+        src: "{{ hermes_cache }}/uv-{{ hermes_uv_version }}.tar.gz"
+        dest: "{{ hermes_prefix }}/uv-{{ hermes_uv_version }}"
+        remote_src: true
+        extra_opts: [--strip-components=1]
+        creates: "{{ _uv }}"
+      when: not ansible_check_mode
+
+    - name: Clone Hermes Agent at the pinned commit
+      ansible.builtin.git:
+        repo: "{{ hermes_repo }}"
+        dest: "{{ _src }}"
+        version: "{{ hermes_commit }}"
+        update: false
+        recursive: false
+      register: hermes_git
+      when: not hermes_install_pending | bool
+
+    - name: Assert the checkout is the pin and carries a lockfile
+      ansible.builtin.shell: |
+        set -e
+        test "$(git -C '{{ _src }}' rev-parse HEAD)" = '{{ hermes_commit }}'
+        test -s '{{ _src }}/uv.lock' && test -s '{{ _src }}/pyproject.toml'
+      changed_when: false
+      when: not ansible_check_mode
+
+    # Editable on purpose: upstream's setup.py refuses wheel/sdist builds
+    # ("distributed via the shell installer, Docker image, or Nix"; 2026-10-15,
+    # b51e8b850494). Editable means the venv imports from _src, which is
+    # root-owned and covered by the not-writable assertion below, so the
+    # read-only property holds. Do not set HERMES_NIX_BUILD to get around it.
+    - name: Build the venv from uv.lock (frozen, hash-checked; managed Python from GitHub)
+      ansible.builtin.command:
+        argv: "{{ [_uv, 'sync', '--frozen', '--no-dev', '--compile-bytecode', '--python-preference', 'only-managed']
+                  + (hermes_extras | map('regex_replace', '^', '--extra=') | list) }}"
+        chdir: "{{ _src }}"
+        creates: "{{ _venv }}/bin/hermes"
+      environment:
+        UV_PROJECT_ENVIRONMENT: "{{ _venv }}"
+        UV_PYTHON_INSTALL_DIR: "{{ hermes_prefix }}/python"
+        UV_CACHE_DIR: "{{ hermes_cache }}/uv"
+        UV_NO_CONFIG: "1"
+      when: not ansible_check_mode
+
+    # hermes cannot write __pycache__ into the root-owned source tree, so
+    # compile it here as root once.
+    - name: Byte-compile the source tree (editable install, root-owned)
+      ansible.builtin.command:
+        argv: ["{{ _venv }}/bin/python", "-m", "compileall", "-q", "{{ _src }}"]
+        creates: "{{ _src }}/.compiled"
+      when: not ansible_check_mode
+
+    - name: Mark the source tree compiled
+      ansible.builtin.file: {path: "{{ _src }}/.compiled", state: touch, mode: "0644", modification_time: preserve, access_time: preserve}
+      when: not ansible_check_mode
+
+    - name: Assert the entry point exists
+      ansible.builtin.stat: {path: "{{ _venv }}/bin/hermes"}
+      register: hermes_entry
+      failed_when: not hermes_entry.stat.exists
+      when: not ansible_check_mode
+
+    - name: Point venv and src at this commit
+      ansible.builtin.file: {src: "{{ item.src }}", dest: "{{ item.dest }}", state: link, force: true}
+      loop:
+        - {src: "{{ _venv }}", dest: "{{ hermes_venv }}"}
+        - {src: "{{ _src }}", dest: "{{ hermes_prefix }}/src"}
+      when: not ansible_check_mode
+
+    # uv creates its advisory lock files group/other-writable: <venv>/.lock and
+    # <prefix>/python/.lock (both observed 2026-10-15). They are never imported
+    # or executed, so exactly these two paths are excluded. Anything else
+    # writable still fails the run.
+    - name: Nothing under the prefix is writable by anyone but root
+      ansible.builtin.command:
+        argv: [find, "{{ hermes_prefix }}", -perm, /022, -not, -type, l,
+               -not, -path, "{{ hermes_prefix }}/venv-*/.lock",
+               -not, -path, "{{ hermes_prefix }}/python/.lock", -print]
+      register: hermes_writable
+      changed_when: false
+      check_mode: false
+      failed_when: hermes_writable.stdout | length > 0
+      when: not hermes_install_pending | bool

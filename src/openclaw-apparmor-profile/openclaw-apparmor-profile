@@ -1,0 +1,87 @@
+# /etc/apparmor.d/openclaw
+# AppArmor profile for the OpenClaw background service.
+#
+# A named profile with no attachment path: it applies only when systemd asks
+# for it with AppArmorProfile=openclaw. The previous version was named
+# /usr/bin/python3.openclaw — a binary that does not exist — while the unit
+# asked for "usr.bin.python3.openclaw", the file name rather than the profile
+# name, so systemd could not find the profile and the unit failed at exec.
+#
+# Status: syntax-checked with apparmor_parser -Q (no kernel load); not yet
+# loaded on quantum. Deploy from the playbook, not by hand.
+#
+# Known gap (Review D5): "network inet stream" still allows any egress,
+# including exfiltration with curl. AppArmor cannot restrict by destination on
+# this kernel; that needs an nftables rule keyed on the service's cgroup.
+
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile openclaw {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+  include <abstractions/python>
+
+  # --- Interpreter ------------------------------------------------------------
+  # abstractions/python covers the standard library for every 3.x minor. The
+  # old rules here used python3.[0-9], which matches 3.1 but not 3.12 or 3.14.
+  /usr/bin/python3* mr,
+  /usr/local/lib/python3*/** r,
+
+  # --- Credential directories: denied outright --------------------------------
+  deny @{HOME}/.ssh/** rw,
+  deny @{HOME}/.gnupg/** rw,
+  deny /root/** rw,
+  deny /var/backups/** rw,
+  deny /etc/credstore/** rw,
+  deny /etc/step-ca/** rw,
+  deny /var/lib/llm-hasher/** rw,
+
+  # --- Working state ----------------------------------------------------------
+  /var/lib/containers/openclaw/ r,
+  /var/lib/containers/openclaw/** rwk,
+
+  # --- The vault ---------------------------------------------------------------
+  # OpenClaw writes synthesised notes into the Obsidian vault, so it may read
+  # and write Markdown there. It may not write the parts of the vault that are
+  # executed or trusted by something else:
+  #   .obsidian/  community plugins are JavaScript that Obsidian runs
+  #   .vscode/    tasks and settings that VS Code runs
+  #   .git/       hooks and config that git runs on every commit and push
+  #   src/        the gateway, llm-hasher, compose file and Ansible playbook,
+  #               which the operator builds and runs as root
+  /srv/projects/second-brain/ r,
+  /srv/projects/second-brain/** rwk,
+  deny /srv/projects/second-brain/**/.obsidian/** w,
+  deny /srv/projects/second-brain/.obsidian/** w,
+  deny /srv/projects/second-brain/**/.vscode/** w,
+  deny /srv/projects/second-brain/.vscode/** w,
+  deny /srv/projects/second-brain/**/.git/** w,
+  deny /srv/projects/second-brain/.git/** w,
+  deny /srv/projects/second-brain/**/src/** w,
+
+  # --- System information read by common Python libraries --------------------
+  /sys/devices/system/cpu/ r,
+  /sys/devices/system/cpu/** r,
+  @{PROC}/ r,
+  @{PROC}/@{pid}/stat r,
+  @{PROC}/@{pid}/status r,
+  @{PROC}/meminfo r,
+
+  # --- Network ------------------------------------------------------------------
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+
+  # --- Tools the agent may run, inside this profile ----------------------------
+  # Merged /usr: /bin is a symlink to /usr/bin and AppArmor matches the resolved
+  # path, so a rule for /bin/bash alone never matched anything.
+  /{usr/,}bin/bash ix,
+  /{usr/,}bin/sh ix,
+  /{usr/,}bin/dash ix,
+  /usr/bin/git ix,
+  /usr/lib/git-core/* ix,
+  /usr/bin/curl ix,
+}

@@ -1,0 +1,82 @@
+---
+# This role prepares and validates. It never writes a secret: Ansible would put
+# it in a fact, a log or the vault. The operator writes the key by hand, per the
+# procedure in src/compose/README.md.
+- name: Create the out-of-vault configuration and credential directories
+  become: false
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0700"
+  loop:
+    - "{{ compose_env_file | dirname }}"
+    - "{{ compose_credentials_dir }}"
+
+- name: Check whether the env file exists
+  become: false
+  ansible.builtin.stat:
+    path: "{{ compose_env_file }}"
+  register: compose_env
+
+- name: Seed the env file from the example, once, without values
+  become: false
+  ansible.builtin.copy:
+    src: "{{ sovereign_src_root }}/compose/.env.example"
+    dest: "{{ compose_env_file }}"
+    mode: "0600"
+    force: false
+  when: not compose_env.stat.exists
+
+- name: Point CREDENTIALS_DIR at the credentials directory
+  # A path, not a secret, so the role owns it. Compose refuses to start without
+  # it (${CREDENTIALS_DIR:?}). The key file inside it is still written by hand.
+  # Skipped in a dry run before the env file exists: there is nothing to edit.
+  become: false
+  ansible.builtin.lineinfile:
+    path: "{{ compose_env_file }}"
+    regexp: '^CREDENTIALS_DIR='
+    line: "CREDENTIALS_DIR={{ compose_credentials_dir | expanduser }}"
+  when: compose_env.stat.exists or not ansible_check_mode
+
+- name: Validate the compose file
+  become: false
+  ansible.builtin.command:
+    argv: [podman-compose, --env-file, "{{ compose_env_file | expanduser }}",
+           -f, "{{ sovereign_src_root }}/{{ compose_file }}", config]
+  register: compose_validate
+  changed_when: false
+  check_mode: false
+  failed_when: compose_validate.rc != 0
+  # In a first dry run the env file does not exist yet; the apply run validates.
+  when: compose_env.stat.exists or not ansible_check_mode
+
+- name: Bring the stack up
+  # Bounded: podman-compose once waited 7 h without output (2026-10-04). The
+  # first run pulls and builds; 30 minutes covers that, and a hang now fails
+  # with rc 124 instead of blocking make.
+  become: false
+  ansible.builtin.command:
+    argv: [timeout, "{{ containers_up_timeout }}", podman-compose, --env-file, "{{ compose_env_file | expanduser }}",
+           -f, "{{ sovereign_src_root }}/{{ compose_file }}", up, -d]
+  register: compose_up
+  changed_when: compose_up.rc == 0
+  when: containers_stack_up | bool and not ansible_check_mode
+
+- name: Wait for the boundary to answer
+  # Readiness is checked here, not by compose (see depends_on in the compose
+  # file). A 503 from the hasher while Presidio is still loading is correct
+  # behaviour (D8); the task waits for any answer, then reports.
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ item.port }}/readyz"
+    status_code: [200, 503]
+    use_proxy: false
+  register: boundary_ready
+  retries: 60
+  delay: 5
+  until: boundary_ready.status in [200, 503]
+  loop:
+    - {name: llm-hasher, port: "{{ ports.llm_hasher }}"}
+    - {name: gateway, port: "{{ ports.gateway }}"}
+  loop_control:
+    label: "{{ item.name }}"
+  when: containers_stack_up | bool and not ansible_check_mode

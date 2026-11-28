@@ -1,0 +1,119 @@
+---
+- name: Verify
+  when: not ansible_check_mode
+  block:
+    - name: Import dlib, OpenCV and numpy in the venv
+      ansible.builtin.command: >-
+        {{ howdy_python }} -c "import dlib, cv2, numpy;
+        print(dlib.__version__, cv2.__version__, numpy.__version__)"
+      register: howdy_imports
+      changed_when: false
+      become: false
+
+    - name: Assert dlib is the pinned version
+      ansible.builtin.assert:
+        that: howdy_imports.stdout.split()[0] == howdy_dlib_version
+        fail_msg: "venv reports {{ howdy_imports.stdout }}"
+
+    - name: Check the installed files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: true          # the venv's python3 is a symlink
+      loop:
+        - "{{ howdy_pam_module }}"
+        - "{{ howdy_bin }}"
+        - "{{ howdy_py_dir }}/compare.py"
+        - "{{ howdy_config_file }}"
+        - "{{ howdy_python }}"
+      register: howdy_files_stat
+
+    # Everything that decides an authentication must be root's alone.
+    - name: Assert they exist and only root can change them
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.pw_name == 'root'
+          - not item.stat.wgrp
+          - not item.stat.woth
+        fail_msg: "{{ item.item }}: missing, or writable by someone other than root."
+        quiet: true
+      loop: "{{ howdy_files_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Check the dlib model files
+      ansible.builtin.stat:
+        path: "{{ howdy_dlib_data_dir }}/{{ item | regex_replace('\\.bz2$', '') }}"
+      loop: "{{ howdy_dlib_models.keys() | list }}"
+      register: howdy_dlib_data_stat
+
+    - name: Assert the dlib model files are in place
+      ansible.builtin.assert:
+        that: item.stat.exists and item.stat.size > 0
+        quiet: true
+      loop: "{{ howdy_dlib_data_stat.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    # What compare.py does first, with the empty environment pam_howdy gives
+    # it: import from the installed sources, load all three dlib models.
+    - name: Load the dlib models the way PAM runs compare.py
+      ansible.builtin.command:
+        argv:
+          - env
+          - -i
+          - "{{ howdy_python }}"
+          - -c
+          - >-
+            import sys; sys.path.insert(0, '{{ howdy_py_dir }}');
+            import dlib, paths_factory as p;
+            dlib.shape_predictor(p.shape_predictor_5_face_landmarks_path());
+            dlib.face_recognition_model_v1(p.dlib_face_recognition_resnet_model_v1_path());
+            dlib.cnn_face_detection_model_v1(p.mmod_human_face_detector_path());
+            print(p.dlib_data_dir_path(), p.config_file_path(), p.user_model_path('x'))
+      register: howdy_paths
+      changed_when: false
+      become: false
+
+    - name: Assert the compiled-in paths are the ones the role manages
+      ansible.builtin.assert:
+        that:
+          - howdy_paths.stdout.split()[0] == howdy_dlib_data_dir
+          - howdy_paths.stdout.split()[1] == howdy_config_file
+          - howdy_paths.stdout.split()[2] == howdy_models_dir ~ '/x.dat'
+        fail_msg: "compiled-in paths: {{ howdy_paths.stdout }}"
+
+    - name: Read the PAM files after the change
+      ansible.builtin.slurp:
+        src: "/etc/pam.d/{{ item }}"
+      loop: "{{ (howdy_pam_services + ['common-auth', 'sudo', 'polkit-1', 'su']) | unique }}"
+      register: howdy_pam_after
+      failed_when: false
+
+    - name: Assert the order in scope — IR hook, Howdy, then common-auth
+      ansible.builtin.assert:
+        that: >-
+          (item.content | b64decode).splitlines()
+          | select('search', '^\s*(auth\s.*(linux-enable-ir-emitter|pam_howdy\.so)|@include\s+common-auth)')
+          | map('regex_search', 'linux-enable-ir-emitter|pam_howdy|common-auth') | list
+          == ((['linux-enable-ir-emitter'] if howdy_ir_hook | bool else []) + ['pam_howdy', 'common-auth'])
+        fail_msg: "/etc/pam.d/{{ item.item }}: expected IR hook, Howdy, then common-auth."
+        quiet: true
+      loop: "{{ howdy_pam_after.results | selectattr('item', 'in', howdy_pam_services) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Assert Howdy is absent everywhere out of scope
+      ansible.builtin.assert:
+        that:
+          - "'pam_howdy' not in (item.content | default('') | b64decode)"
+          - "'linux-enable-ir-emitter' not in (item.content | default('') | b64decode)"
+        quiet: true
+      loop: "{{ howdy_pam_after.results | rejectattr('item', 'in', howdy_pam_services) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Check for an enrolled model
+      ansible.builtin.stat:
+        path: "{{ howdy_models_dir }}/{{ admin_user }}.dat"
+      register: howdy_model_stat

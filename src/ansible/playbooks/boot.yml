@@ -1,0 +1,11 @@
+---
+# GUARDED: bootloader and initramfs. Never part of site.yml.
+# Rollback: src/plymouth/uninstall_plymouth_theme.sh, which reads the
+# /var/lib/sovereign-plymouth/original.env this role writes once, before its
+# first change.
+#   sudo -v && ansible-playbook --check --diff playbooks/boot.yml
+- name: Boot splash (Plymouth and GRUB)
+  hosts: quantum
+  gather_facts: true
+  roles:
+    - {role: boot_plymouth, tags: [boot, plymouth]}

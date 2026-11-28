@@ -1,0 +1,4 @@
+credentials/
+.env
+workspace/
+acra/acra-keys/

@@ -1,0 +1,22 @@
+---
+# Collectors that need the host: they run as system services, not rootless
+# containers, because they read the system journal, /sys and /proc of every
+# process. All listen on 127.0.0.1 only. Status: UNTESTED on quantum.
+monitoring_host_textfile_dir: /var/lib/prometheus/node-exporter
+monitoring_host_node_packages:
+  - prometheus-node-exporter
+  - prometheus-node-exporter-collectors   # apt, smartmon, nvme textfile timers
+  - smartmontools
+  - nvme-cli
+# GPU metrics from amdgpu sysfs (busy, VRAM, power, temperatures, fan), every
+# 15 s. No rocm-smi: the same numbers, without exercising its AppArmor profile
+# four times a minute.
+monitoring_host_gpu_interval: 15s
+# Grafana's signed apt repository, for Alloy (the log shipper). The key is
+# fetched over HTTPS on first run and then kept (trust on first use).
+monitoring_host_grafana_repo: https://apt.grafana.com
+monitoring_host_grafana_key: https://apt.grafana.com/gpg.key
+# Shipped to Loki besides the journal. Caddy and the rootless containers log to
+# the journal already (podman's journald driver).
+monitoring_host_log_files:
+  - {job: tetragon, path: /var/log/tetragon/tetragon.log}

@@ -1,0 +1,438 @@
+---
+# ==============================================================================
+# quantum — declared state
+# ==============================================================================
+# This file is the single source of truth for the facts the roles need. The
+# corpus disagrees with itself on the mainboard, RAM, the filesystem under
+# /srv/projects, the gateway implementation, the port assignments and the
+# service users. Rather than resolve those in prose, every number a role needs
+# is declared once here and referenced by variable.
+#
+# Values are as measured on the live host, dated. The live host still beats
+# this file; when they differ, correct this file.
+# ==============================================================================
+
+# --- Hardware (verified 2026-09-27) -------------------------------------------
+gpu_arch: gfx1100                   # Navi 31, RX 7900 XTX
+gpu_vram_total_gib: 24
+gpu_vram_desktop_gib: 3.4           # three HDR heads at idle; no iGPU to fall back on
+gpu_vram_usable_gib: 20.6           # budget inference against THIS, not 24
+gpu_power_cap_min_w: 294            # power1_cap_min/max in µW, read live.
+gpu_power_cap_max_w: 350            # Both documented profiles (290/355/410) are out of range — H2.
+host_ram_gib: 32                    # 2x16 GB, one per channel. Ch 1's "64 GB" is wrong.
+
+# --- Storage (rebuilt 2026-10-18, reinstall runbook "Target layout") ---------
+# Every disk is LUKS2 (4096-byte sectors, perf/discard flags in the header),
+# EXCEPT the SN7100 since 2026-10-22 (Automation/vg-nvme-luks-per-lv-runbook.md):
+# there the PV sits on the plain partition, games and models are unencrypted
+# (public data: proposed §4.1 rule, Risk Register §38), and projects and lancedb
+# each carry their own LUKS2 inside the LV (crypt_on: lv), unlocked by TPM2
+# (PCR 7) with a passphrase fallback. The root also unlocks by TPM2 (PCR 7);
+# every other data volume unlocks from its keyfile in /etc/cryptsetup-keys.d,
+# listed in /etc/crypttab. One VG per disk. fstab
+# addresses every volume by LABEL (the LV name; the q_ prefix was dropped 24 Oct). Built by hand on 18 Oct;
+# roles/storage_identity still encodes the old ntfs3 layout and does NOT read
+# this list correctly yet (its serial check walks label -> parent disk, which
+# for a volume on LVM-on-LUKS is a dm device without a serial). Rewritten under
+# runbook 0.3; until then `make storage-*` refuses.
+#
+# serial = the physical disk under the volume. crypt = the /etc/crypttab name
+# (absent = not encrypted). crypt_on: lv = LUKS inside the LV (LUKS-on-LVM);
+# absent = LUKS under the PV (LVM-on-LUKS) or directly on the partition.
+storage_volumes:
+  # SN7100 2 TB, vg_nvme: fast sequential reads (models, games)
+  - {label: games,      mount: /srv/games,          fstype: ext4,                   vg: vg_nvme, serial: "NVME0-SERIAL"}
+  - {label: models,     mount: /srv/models,         fstype: ext4,                   vg: vg_nvme, serial: "NVME0-SERIAL"}
+  - {label: projects,   mount: /srv/projects,       fstype: ext4, crypt: q-projects, crypt_on: lv, unlock: tpm2, vg: vg_nvme, serial: "NVME0-SERIAL"}
+  - {label: lancedb,    mount: /var/lib/lancedb,    fstype: ext4, crypt: q-lancedb,  crypt_on: lv, unlock: tpm2, vg: vg_nvme, serial: "NVME0-SERIAL"}
+  # Samsung 970 EVO Plus 1 TB, vg_plus: random I/O, endurance
+  - {label: containers, mount: /var/lib/containers, fstype: ext4, crypt: q-plus,    vg: vg_plus, serial: NVME1-SERIAL}
+  - {label: datalake,   mount: /srv/datalake,       fstype: ext4, crypt: q-plus,    vg: vg_plus, serial: NVME1-SERIAL}
+  # Samsung 860 EVO 1 TB, vg_sata: sync folders, VM, scratch
+  - {label: sync,       mount: /srv/sync,           fstype: ext4, crypt: q-sata,    vg: vg_sata, serial: NVME2-SERIAL}
+  - {label: vm,         mount: /srv/vm,             fstype: ext4, crypt: q-sata,    vg: vg_sata, serial: NVME2-SERIAL}
+  - {label: scratch,    mount: /srv/scratch,        fstype: ext4, crypt: q-sata,    vg: vg_sata, serial: NVME2-SERIAL}
+  # HDDs, ~15 years old: second copies only. XFS (decided 18 Oct: reflinks)
+  - {label: corpora,    mount: /srv/corpora,        fstype: xfs,  crypt: q-corpora, serial: HDD0-SERIAL}
+  - {label: backups,    mount: /var/backups,        fstype: xfs,  crypt: q-backups, serial: HDD1-SERIAL}
+  # Root: Samsung 970 EVO 250 GB, LUKS2, TPM2 + password + recovery slots
+  - {label: root,       mount: /,                   fstype: ext4, crypt: luks-00000000-0000-4000-8000-000000000001, serial: SSD0-SERIAL}
+
+# Bind mounts from /srv/sync into the home, so roles/onedrive's "sync_dir under
+# ~" preflight still passes while the data sits on the 860 EVO (open decision 15).
+# ObsidianVaults (second-brain) added 20 Oct: moved from ~ to the 860 EVO, bound
+# back at ~/ObsidianVaults. Declaration only: no role consumes this list yet; the
+# binds themselves are fstab lines set by hand (reinstall runbook Phase 10),
+# except GoogleDrive, which roles/gdrive owns since 20 Oct (gdrive_bind_*).
+sync_bind_mounts: [OneDrive, Dropbox, GoogleDrive, ObsidianVaults]
+
+# Bluetooth (roles/bluetooth_hid). 20 Oct: the ASUS USB-BT500 is removed; the
+# onboard Intel AX200 (USB 8087) is the controller again. Re-pair the keyboard
+# after the run: bonds are per adapter.
+bt_hid_disable_intel: false
+
+# Random-key swap on both Crucial BX500 120 GB (SSD1-SERIAL = cswap0,
+# SSD2-SERIAL = cswap1), pri=10 each: striped by the kernel, no md. Hibernation
+# impossible (RESUME=none). vm.swappiness=10 in /etc/sysctl.d/90-quantum-swap.conf.
+swap_devices:
+  - {crypt: cswap0, partlabel: q-swap0, serial: SSD1-SERIAL}
+  - {crypt: cswap1, partlabel: q-swap1, serial: SSD2-SERIAL}
+swap_swappiness: 10
+
+# The ESP is on the 970 EVO 250 GB (partition GUID 00000000-0000-4000-8000-000000000003,
+# Boot0002). The old ESP on the 860 EVO and its Windows/ubuntu entries are gone (18 Oct).
+
+# --- Identity -----------------------------------------------------------------
+admin_user: operator
+admin_uid: 1000
+
+# Shared group for service accounts that must write the ntfs3 /srv volumes
+# under their own uid. operator is deliberately NOT a member: the mount's uid=
+# makes it the owner of every inode, so membership would add nothing.
+quantum_group: quantum
+quantum_gid: 6000
+quantum_members:
+  - ollama
+
+# Boundary and secret-holding services. None touch these volumes, and group
+# write on /srv/projects is code execution while H1 stands (noexec absent).
+# storage_identity asserts this list and quantum_members do not intersect.
+quantum_forbidden_members: [caddy, step-ca, sovereign-ai-gateway, llm-hasher, databunker, presidio, root]
+
+# Group that owns the Corsair HID nodes via /etc/udev/rules.d/99-openlinkhub.rules.
+# 973 is the LIVE value, measured 2026-10-02 — the group already exists from the
+# September install. Do not renumber it: /opt/OpenLinkHub and everything under it
+# is owned by this gid, as is the udev rule's OWNER=, and changing it orphans
+# both. The 6001 this file carried until 2026-10-02 was invented before the
+# existing install was found, and would have silently renumbered the group.
+openlinkhub_gid: 973
+
+# --- Inbound firewall (reinstall runbook 0.16, decided 18 Oct) ---------------
+# Steam Remote Play (TCP 27036-27037, UDP 27031-27036) and KDE Connect
+# (TCP/UDP 1714-1764) are the only inbound exceptions to Invariant 3, and only
+# from these sources. Used by the inet quantum_inbound table (not written yet).
+inbound_app_sources: [192.0.2.0/24]
+
+# --- Paths --------------------------------------------------------------------
+vault_path: /home/operator/src/github/LemcheNET/workstation   # GitHub LemcheNET/workstation (18 Oct)
+ollama_models_dir: /srv/models              # own ext4 LV on the SN7100 (18 Oct); owned by ollama with D2
+ollama_home: /var/lib/ollama
+
+# --- Ports (the compose header is the authority; mirrored here once) ----------
+ports:
+  caddy_https: 443
+  caddy_admin: 2019
+  step_ca: 9000             # loopback; ACME directory for Caddy, client certs via `step`
+  gateway: 8080
+  llm_hasher: 8081
+  ollama: 11434
+  ollama_cpu: 11435         # CPU-only, read-only second Ollama: embeddings + autocomplete (roles/ollama_cpu, 2026-10-16). No Caddy site
+  llama_moe: 11436          # llama-server, MoE experts in RAM (roles/llama_moe, 2026-10-16). No Caddy site
+  lm_studio: 1234
+  comfyui: 8188
+  lemonade: 13305           # rootless Quadlet, loopback; image generation only (roles/lemonade, 2026-10-15). No Caddy site
+  openclaw: 1984             # loopback; Caddy mTLS at openclaw.sovereign.local (ADR-0001 A10)
+  anythingllm: 3001
+  presidio_analyzer: 5001
+  presidio_anonymizer: 5002
+  databunker: 3000
+  structurizr: 8090
+  structurizr_mcp: 8091     # rootless Quadlet, Internal=true network; DSL tools for the gateway (roles/boundary, 2026-10-21). No Caddy site
+  kroki: 8000
+  niolesk: 8017
+  openlinkhub: 27003        # loopback WebUI; no Caddy site block, no hostname
+  open_webui: 3080          # rootless pod, published on 127.0.0.1 only
+  open_notebook: 8502       # rootless pod (frontend; API and SurrealDB stay pod-local)
+  speech: 8030              # rootless Quadlet, Internal=true network; STT + TTS (roles/speech, 2026-10-16). No Caddy site
+  # Monitoring (roles/monitoring_host, roles/monitoring_stack). All loopback.
+  prometheus: 9090
+  loki: 3100
+  loki_grpc: 9095
+  grafana: 3030             # not 3000: Databunker
+  node_exporter: 9100
+  alloy: 12345
+  blackbox: 9115
+  podman_exporter: 9882
+  tetragon_metrics: 2112
+
+# Names under sovereign.local, all resolving to 127.0.0.1 (/etc/hosts and the
+# AddHost lines of the Caddy and step-ca containers).
+caddy_hosts:
+  [ca.sovereign.local, ollama.sovereign.local, gateway.sovereign.local,
+   presidio.sovereign.local, databunker.sovereign.local,
+   anythingllm.sovereign.local, modeling.sovereign.local,
+   kroki.sovereign.local, niolesk.sovereign.local, openclaw.sovereign.local,
+   openwebui.sovereign.local, notebook.sovereign.local, grafana.sovereign.local]
+
+# --- Pinned downloads (2026-10-04) -------------------------------------------
+# Installed outside apt's signature chain, so pinned here. Empty = the role
+# refuses to run. Trust-on-first-use for amdgpu-install (AMD publishes no
+# checksum); Tetragon publishes a checksum asset with each release.
+#   curl -fsSL https://repo.radeon.com/amdgpu-install/31.50/ubuntu/resolute/amdgpu-install_31.50.315000-1_all.deb | sha256sum
+#   curl -fsSL https://github.com/cilium/tetragon/releases/download/v1.7.1/tetragon-v1.7.1-amd64.tar.gz | sha256sum
+#     (compare with the release's checksum asset before pasting)
+# amdgpu-install 31.50 (resolute): computed 2026-10-04 from Claude's sandbox, a
+# different network from quantum, so a match on the host is two vantage points.
+rocm_driver_install_sha256: "91be3e18048d0f0bdbd928c769b7a7ef73befd364e349dbbc494f5e6d6d6eb4c"
+tetragon_sha256: "2f36a7bbb2b3d77a011383a01c8f804fe7761d934a76ff2fdf99ebad6f3e89ae"
+
+# --- OpenClaw (roles/openclaw, ADR-0001) — 2026-10-14 -------------------------
+# Node from nodejs.org (LTS, sha256 from SHASUMS256.txt, recomputed from a
+# download in Claude's sandbox 2026-10-14; they matched). The get_url on quantum
+# is the second vantage point. OpenClaw itself is pinned by the lockfile in
+# roles/openclaw/files/ (412 integrity hashes); openclaw_version must match it.
+# Bump: see roles/openclaw/defaults/main.yml.
+openclaw_node_version: "24.21.0"
+openclaw_node_sha256: "fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6"
+openclaw_version: "2026.10.3"
+# Automations are declared in roles/openclaw/defaults (created disabled). A job
+# is enabled by naming it here after one of its reports has been reviewed.
+# quantum-drift-report: reviewed 2026-10-15 (runs 10:17 and 10:58; ADR-0001 E13, E14).
+openclaw_automations_enabled: [quantum-drift-report]
+
+# --- Perimeter container images (2026-10-04) ----------------------------------
+# Pinned by digest, trust on first use: bin/prereqs pulls the tag on quantum
+# and asks before writing the digest here. Empty = the role refuses to run.
+caddy_image: docker.io/library/caddy:2.11.6-alpine
+caddy_image_digest: "sha256:86d4376ad067063d998533bf06e0c78b97cc8d99cd7cc66f84393165a95a65ed"
+step_ca_image: docker.io/smallstep/step-ca:0.30.2
+step_ca_image_digest: "sha256:e9e8fa3262bf37b130962ffddbf6a64ac188f0bbb80959cf3ddc04c6bf294c3d"
+
+# --- Knowledge-work apps (roles/open_webui, anythingllm, open_notebook) ------
+# Digests read from the registries on 2026-10-04 from Claude's sandbox (index
+# digests); a pull on quantum that resolves differently fails, which is the
+# second vantage point. Bump tag and digest together.
+open_webui_image: ghcr.io/open-webui/open-webui:v0.12.1-slim
+open_webui_image_digest: "sha256:a657efa8f1ce157ecd0409d2f4096d308cd11a742061b167383b10cb9a310f5d"   # bin/update 2026-10-14
+anythingllm_image: docker.io/mintplexlabs/anythingllm:1.18.0
+anythingllm_image_digest: "sha256:5461782e7db41318a516925949a8f8366e258dd576411fca7961fe77dff054cc"   # bin/update 2026-10-14
+open_notebook_image: docker.io/lfnovo/open_notebook:1.15.0
+open_notebook_image_digest: "sha256:54b2025a4a4853c188f74b9b8246eca8c5480e5dd1babfa92db1038ff2f30212"   # bin/update 2026-10-14
+surrealdb_image: docker.io/surrealdb/surrealdb:v2.7.0     # Open Notebook pins SurrealDB v2; :latest is v3
+surrealdb_image_digest: "sha256:e5d7387e3727bbe2f7cd6d869e48cd34777272258572ead37c9656b25f745723"
+
+# Model routing for every app (decision 2026-10-04): chat goes through the
+# gateway's OpenAI-compatible /v1 (claude-* models leave the host tokenized,
+# everything else is served by Ollama); embeddings and autocomplete go to
+# Ollama directly, because the gateway has no /v1/embeddings or FIM route.
+apps_gateway_url: "http://127.0.0.1:{{ ports.gateway }}/v1"
+apps_ollama_url: "http://127.0.0.1:{{ ports.ollama }}"
+# The one place the default local chat model is named (2026-10-10: gemma4:26b ->
+# qwen3.8:27b). roles/ollama (smoke test, pull) and every app below read it.
+# 2026-10-16: the text-only derivative of qwen3.8:27b (catalogue below): the
+# same weights, renderer, parser and parameters without the vision projector,
+# which frees ~1.1 GiB of VRAM for llama-moe. Images go to qwen3-vl:8b.
+# Tag written out: /api/ps reports "name:latest", and the smoke test and the
+# preload match the resident model by exact name.
+default_chat_model: qwen38-27b-text-32k:latest
+# Context the default model is loaded with: server-wide (OLLAMA_CONTEXT_LENGTH)
+# and for the preload, so the gateway's /v1 requests (which cannot set num_ctx)
+# hit the resident runner instead of forcing a reload.
+default_chat_context: 32768
+apps_chat_model: "{{ default_chat_model }}"
+apps_chat_context: "{{ default_chat_context }}"
+# The chat models the apps offer. With gateway_list_local_models the gateway's
+# GET /v1/models returns the local Ollama models (cloud names are never listed;
+# names containing a gateway_local_models_hide substring are left out), so apps
+# that build their picker from it (Open WebUI) discover whatever `ollama pull`
+# brought in, with no change here. apps_chat_models is then only an optional
+# allowlist: leave it empty to offer everything the gateway lists. With listing
+# off, the gateway's /v1/models is empty and this list is the picker. Ollama
+# model names; claude-* names would leave the host (tokenized) and wait for
+# the §4.1 policy.
+gateway_list_local_models: true
+# embed, -base: embedding and FIM models. bge-: bge-m3 (and any bge reranker),
+# which have no "embed" in the name. qwen2.5:32b: offered only as its 8k
+# derivative below, which fits in VRAM (2026-10-15). A UX filter, not a control:
+# routing is unchanged and a hidden name still answers if asked for directly.
+gateway_local_models_hide: ["embed", "-base", "bge-", "qwen2.5:32b", "qwen3.8:27b"]
+apps_chat_models: "{{ [] if gateway_list_local_models else [apps_chat_model] }}"
+apps_embedding_model: nomic-embed-text:latest
+apps_autocomplete_model: qwen2.5-coder:1.5b-base
+# Models the apps need, pulled into Ollama if missing.
+apps_ollama_models: ["{{ apps_embedding_model }}", "{{ apps_autocomplete_model }}"]
+# 2026-10-16 (Phase 1): embeddings and autocomplete move to the CPU-only
+# instance (roles/ollama_cpu, 127.0.0.1:11435), so the GPU holds the chat model
+# alone. Pulls still go through the GPU instance (apps_ollama_url), the store's
+# only writer; the CPU instance reads the same store. false = everything back
+# on the GPU instance (rollback: `make inference apps`).
+ollama_cpu_enabled: true
+apps_ollama_cpu_url: "http://127.0.0.1:{{ ports.ollama_cpu }}"
+apps_embedding_url: "{{ apps_ollama_cpu_url if ollama_cpu_enabled else apps_ollama_url }}"
+apps_autocomplete_url: "{{ apps_ollama_cpu_url if ollama_cpu_enabled else apps_ollama_url }}"
+# roles/ollama smoke test: models that must fit beside the chat model ON THE GPU.
+ollama_coresident_models: "{{ [] if ollama_cpu_enabled else apps_ollama_models }}"
+# Phase 3: read into the page cache after boot (roles/ollama, ollama-warm).
+# Measured: cold 11.8 s vs warm 4.1 s for a 27B. ~25 GB of the 40 GiB budget.
+ollama_warm_models: [qwen25-32b-q4km-8k, qwen3-vl:8b]
+
+# --- Model catalogue (2026-10-15) ---------------------------------------------
+# The models Open WebUI and Open Notebook are given: Scaffolding/Platform
+# Specification's model table, corrected against the Ollama registry on
+# 2026-10-15. This list is normative; the spec table is research.
+#   roles/ollama        pulls every entry without `from` (make inference), and
+#                       builds every entry with `from` from that tag, num_ctx
+#                       baked (the gateway's /v1 cannot set num_ctx per request)
+#   Open WebUI          sees chat and vision models via the gateway's /v1/models
+#   roles/open_notebook registers chat/vision as language models (provider
+#                       openai_compatible = the gateway) and embedding models
+#                       (provider ollama), then sets its defaults
+# role: chat | vision | embedding | autocomplete | source (pulled only to
+# derive from; hidden from the pickers by gateway_local_models_hide).
+# Vision models take images through the gateway's local path (D9, 2026-10-15).
+# Deliberately absent: the two bge rerankers (Ollama has no rerank API, and
+# hans-tech/bge-reranker-v2-m3 has no :latest tag) and faster-whisper (not an
+# Ollama model). Both wait for their own services: Operator Reference §6.
+# qwen3-embedding is pinned to :0.6b; :latest is the 8b (4.7 GB), which does
+# not fit beside the chat model.
+ollama_catalogue:
+  - {name: qwen3.8:27b, role: source}                         # ~17 GB incl. 888 MiB vision projector; hidden
+  - {name: "{{ default_chat_model }}", from: qwen3.8:27b, num_ctx: "{{ default_chat_context }}", text_only: true, role: chat}  # no projector
+  - {name: gemma4:26b, role: chat}                            # ~17 GB, MoE 4B active
+  - {name: qwen3.5:27b, role: chat}                           # ~17 GB
+  - {name: qwen2.5:32b, role: source}                         # ~20 GB; 32k KV does not fit
+  - {name: qwen25-32b-q4km-8k, role: chat, from: qwen2.5:32b, num_ctx: 8192}
+  - {name: qwen2.5vl:7b, role: vision}                        # ~6 GB
+  - {name: qwen3-vl:8b, role: vision}                         # ~6 GB
+  - {name: "{{ apps_embedding_model }}", role: embedding}     # nomic-embed-text, 274 MB, the default
+  - {name: qwen3-embedding:0.6b, role: embedding}             # 639 MB
+  - {name: bge-m3:latest, role: embedding}                    # 1.2 GB, multilingual
+  - {name: "{{ apps_autocomplete_model }}", role: autocomplete}
+ollama_pull_models: "{{ ollama_catalogue | rejectattr('from', 'defined') | map(attribute='name') | list }}"
+ollama_derived_models: "{{ ollama_catalogue | selectattr('from', 'defined') | list }}"
+# App data: the sandbox SSD (/var/lib/containers), owned by admin_user, 0700.
+apps_data_root: /var/lib/containers
+
+# --- Lemonade (roles/lemonade, playbooks/lemonade.yml) — added 2026-10-15 ----
+# Image generation only (sd-cpp). Not in `make`; `make lemonade`. Digest pinned
+# by bin/prereqs on first run (trust on first use). Empty = the role refuses.
+lemonade_image: ghcr.io/lemonade-sdk/lemonade-server:v11.9.0
+lemonade_image_digest: "sha256:7c780707cd695392a8680f557c7c1d55521383a71b1c4c5a9d9e6a226a1bee91"
+
+# --- Local speech (roles/speech, playbooks/speech.yml) — added 2026-10-16 ---
+# Speaches: faster-whisper STT + Kokoro TTS, OpenAI-compatible, CPU only, on
+# 127.0.0.1:{{ ports.speech }}. Closes MOD-1. speech_enabled also wires Open
+# Notebook to it (roles/open_notebook): STT/TTS endpoints, the pod's pasta
+# forward, model registration and the default speech slots. Speech never goes to
+# a cloud model: no cloud STT/TTS provider anywhere (proposed rule, §4.1).
+speech_enabled: true
+# Digest read from ghcr.io 2026-10-16 (OCI index of 0.8.3-cpu, the latest
+# stable tag; 0.9.0 is at rc.3). A pull on quantum that resolves differently fails.
+speech_image: ghcr.io/speaches-ai/speaches:0.8.3-cpu
+speech_image_digest: "sha256:21e3df06d842fb7802ab470dd77c25f0e8c0d22950e8d8c6ae886e851af53ef8"
+# Multilingual (Danish/Swedish/English sources). The Platform Specification's
+# faster-whisper-medium is the fallback if turbo is too slow on CPU.
+speech_stt_model: deepdml/faster-whisper-large-v3-turbo-ct2
+speech_tts_model: speaches-ai/Kokoro-82M-v1.0-ONNX
+speech_tts_voice: af_heart            # smoke test; podcast voices are set per speaker profile
+
+# --- Monitoring images (2026-10-05) -------------------------------------------
+# Digests pinned by bin/prereqs on first run (trust on first use).
+# podman-exporter publishes no release tags we could verify from here; the
+# digest is the pin.
+prometheus_image: docker.io/prom/prometheus:v3.15.0
+prometheus_image_digest: "sha256:efd719c99d83b060d9daefdcf00360461adf279f45ef5391f8d111892118753e"   # bin/update 2026-10-14
+loki_image: docker.io/grafana/loki:3.7.8
+loki_image_digest: "sha256:81a6802ec4bd1b88c564494f06376889ed022998a188826190d26d2754ac2aae"
+grafana_image: docker.io/grafana/grafana:13.2.4
+grafana_image_digest: "sha256:dbbc38ea21103cefb50396340cd88afec779c7e070b0a7bf5a75b4ce46651d3f"   # bin/update 2026-10-14
+blackbox_image: docker.io/prom/blackbox-exporter:v0.29.0
+blackbox_image_digest: "sha256:9613f2884689b6fad9f1939f6a3b0388c93a022cfaededb19545b329b5c83dea"   # bin/update 2026-10-14
+podman_exporter_image: quay.io/navidys/prometheus-podman-exporter:latest
+podman_exporter_image_digest: "sha256:360ee8dc2acb3d64e6339138febc210d25fb4a355dcecdae0cf2a1128011ab17"
+
+# --- Biopass (roles/biopass, playbooks/biopass.yml) — added 2026-10-07 --------
+# Face authentication through PAM. Installed from the upstream .deb, outside
+# apt's signature chain, so pinned. Digests read 2026-10-07 from GitHub's
+# release page AND computed from a download in Claude's sandbox; they matched.
+# A get_url on quantum that resolves differently fails — the third vantage point.
+# Bump version and every digest together:
+#   https://github.com/TickLabVN/biopass/releases/expanded_assets/<tag>
+biopass_version: "1.4.1"
+biopass_deb_sha256: "d3fa8bc12f38c6c9059bb6629116285dcba89cf75b144284f94dc1844e0b1168"
+biopass_model_sha256:
+  yolov8n-face.onnx: "3e81709ceaae911db2dd23bed39aa1fc980b6320e8a8bbf8b587b2a8feaa5a5a"
+  edgeface_s_gamma_05.onnx: "cdc2ced431b4bf071c92f2fe8bb6ed4b5017be4175b4375eaa6e14b255f831ce"
+  edgeface_xs_gamma_06.onnx: "619ffe6f9df592e250e900ed135c2de3d620f6bc0a913f7d0432fa0735073a53"
+  mobilenetv3_antispoof.onnx: "a90d32b1f217658d1eb1ea05d9248d07fbd05c8ee41b4baa4c36b5cde30d40f4"
+  minifas_v2.onnx: "af2381b88f38769222ed93379e12444e2a50814575de1c46170de570c55a42b6"
+# Screen locker only. sudo, su, polkit-1 and sshd are refused by the role unless
+# biopass_accept_root_escalation_risk: true — Risk Register §16.
+biopass_pam_services: [kde]
+# IR emitter for the BRIO (linux-enable-ir-emitter, run by PAM ahead of Biopass).
+# 7.0.0-beta2: upstream's README directs users to it, and it keys the camera by
+# /dev/v4l/by-id. Digest read from the release page 2026-10-07 and recomputed
+# from a download in Claude's sandbox; they matched. Asset name differs from tag.
+biopass_ir_emitter_tag: "7.0.0-beta"
+biopass_ir_emitter_asset: "linux-enable-ir-emitter-7.0.0-beta2-release-x86-64.tar.gz"
+biopass_ir_emitter_sha256: "f7c48323d608291a96ea439a23f45d4dd90fecd5b6b85d7fe42baa72f9b7904b"
+biopass_ir_emitter_version_string: "7.0.0-beta2"
+
+# --- Howdy (roles/howdy, roles/ir_emitter, playbooks/howdy.yml) — 2026-10-07 --
+# IR face unlock for the screen locker with the BRIO. Built from source, so
+# every input is pinned. Digests computed 2026-10-07 in Claude's sandbox; the
+# fetch on quantum is the second vantage point (a mismatch fails the run).
+howdy_version: "d3ab99382f88f043d15f15c1450ab69433892a1c"   # master = 3.0.0; no v3 tag
+howdy_dlib_version: "20.0.1"
+howdy_dlib_sha256: "7cb2a09467de032332c743bc967007f016598c66c9c9ebc54a5b66d3d9e46d54"   # PyPI sdist, matches PyPI's digest
+howdy_dlib_models_commit: "fd81b6308a6a73d4ce08859eb2f4b628a21e27a2"
+howdy_dlib_models:
+  dlib_face_recognition_resnet_model_v1.dat.bz2: "abb1f61041e434465855ce81c2bd546e830d28bcbed8d27ffbe5bb408b11553a"
+  mmod_human_face_detector.dat.bz2: "db9e9e40f092c118d5eb3e643935b216838170793559515541c56a2b50d9fc84"
+  shape_predictor_5_face_landmarks.dat.bz2: "6e787bbebf5c9efdb793f6cd1f023230c4413306605f24f299f12869f95aa472"
+# The BRIO's IR (GREY) node by its stable name. video-index0 is colour.
+howdy_device_path: "/dev/v4l/by-id/usb-046d_Logitech_BRIO_47F58DBA-video-index2"
+# Graphical login (sddm greeter) and the Plasma screen locker (kde). Both are
+# in howdy_pam_services_unprivileged. sudo/polkit need
+# howdy_allow_privileged_services: true. Services not listed here have Howdy
+# removed on the next run, so a hand-added entry does not survive.
+howdy_pam_services: [sddm, kde]
+# linux-enable-ir-emitter (roles/ir_emitter). Same pin as the Biopass role used.
+ir_emitter_tag: "7.0.0-beta"
+ir_emitter_asset: "linux-enable-ir-emitter-7.0.0-beta2-release-x86-64.tar.gz"
+ir_emitter_sha256: "f7c48323d608291a96ea439a23f45d4dd90fecd5b6b85d7fe42baa72f9b7904b"
+ir_emitter_version_string: "7.0.0-beta2"
+
+
+# --- Hermes Agent (roles/hermes_agent, playbooks/hermes.yml) — 2026-10-15 ------
+# Empty values are filled by bin/hermes-pin (`make hermes` runs it): commit and
+# uv pinned trust-on-first-use from GitHub, the model name asked once. The
+# GitHub token is never here: /etc/credstore/hermes.github-token, asked (hidden)
+# on first apply.
+hermes_commit: "b51e8b850494e0a95a4b410c3d9b9a26df9ae261"
+hermes_uv_version: "0.13.1"
+hermes_uv_sha256: "eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220"
+hermes_model: "claude-sonnet-5-5"
+
+# --- OneDrive (roles/onedrive, 2026-10-16) ------------------------------------
+# One entry per account. Seeded once (the client demands --resync after any
+# config change, so the role never rewrites one); sign in per profile in
+# OneDriveGUI. sync_dir must be under ~ and may not overlap the vault or /srv
+# (preflight refuses it: no §4.1 policy yet). A Business/SharePoint profile
+# added in the GUI later is not managed here.
+onedrive_profiles:
+  - name: personal
+    sync_dir: "~/OneDrive"
+    auto_sync: true
+    monitor_interval: 300
+    skip_symlinks: true
+
+# --- Google Drive (roles/gdrive, 2026-10-20) ----------------------------------
+# rclone bisync of ~/GoogleDrive (bind of /srv/sync/GoogleDrive) with the
+# gdrive: remote, every 15 min from a user timer. The remote is created once
+# with `rclone config` (own OAuth client, scope drive); the timer stays off
+# until it exists. Google Docs/Sheets/Slides are skipped (no file form).
+# Defaults hold the rest; override here only what differs.
+gdrive_sync_dir: "~/GoogleDrive"
+gdrive_bind_source: /srv/sync/GoogleDrive
+gdrive_remote: gdrive
+
+# --- Virtual machines (roles/libvirt, 2026-10-20) ------------------------------
+# System-mode libvirt for a Windows 11 guest (Visio/Access, "just in case").
+# Images on vm (/srv/vm); the role refuses to run without it mounted.
+# polkit: every libvirt connection as operator asks for the admin password;
+#   `group` would make operator passwordless root through libvirt-sock.
+# The NAT network stays off: a true here is an Invariant 3 exception (dnsmasq
+#   on virbr0) and turns on ip_forward. Guests use passt instead.
+libvirt_access: polkit
+libvirt_default_network: false

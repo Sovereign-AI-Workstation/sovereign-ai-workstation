@@ -1,0 +1,9 @@
+
+[Service]
+# compose restart: unless-stopped
+Restart=always
+# First start pulls the image.
+TimeoutStartSec=900
+
+[Install]
+WantedBy={{ boundary_target }} default.target

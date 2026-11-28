@@ -1,0 +1,24 @@
+# {{ ansible_managed }}
+[Unit]
+Description=SurrealDB v2 for Open Notebook (pod-local)
+
+[Container]
+ContainerName=open-notebook-surrealdb
+Pod=open-notebook.pod
+Image={{ surrealdb_image | regex_replace(':[^:/]+$', '') }}@{{ surrealdb_image_digest }}
+# Upstream runs it as root for bind mounts; under rootless Podman that is
+# {{ admin_user }} on the host.
+User=root
+Volume={{ open_notebook_data }}/surrealdb:/mydata
+# SURREAL_USER / SURREAL_PASS, read by `surreal start`. Kept off the command
+# line, where any local user could read it in ps.
+EnvironmentFile={{ open_notebook_credentials | expanduser }}/open-notebook.surreal.env
+NoNewPrivileges=true
+# The image sets SURREAL_BIND=0.0.0.0:8000; bind the pod's loopback instead.
+Exec=start --log info --bind 127.0.0.1:8000 rocksdb:/mydata/mydatabase.db
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

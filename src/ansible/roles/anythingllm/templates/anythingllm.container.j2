@@ -1,0 +1,36 @@
+# {{ ansible_managed }}
+[Unit]
+Description=AnythingLLM (rootless, behind Caddy at {{ anythingllm_url }})
+
+[Container]
+ContainerName=anythingllm
+Pod=anythingllm.pod
+Image={{ anythingllm_image | regex_replace(':[^:/]+$', '') }}@{{ anythingllm_image_digest }}
+Volume={{ anythingllm_data }}:/app/server/storage
+Volume={{ anythingllm_vectors }}:/app/server/storage/lancedb
+Volume={{ anythingllm_env_file | expanduser }}:/app/server/.env
+NoNewPrivileges=true
+# No SYS_ADMIN: it only serves the Chromium sandbox of the web scraper, which
+# is left unusable on purpose (it is outbound anyway).
+Environment=STORAGE_DIR=/app/server/storage
+Environment=SERVER_PORT={{ ports.anythingllm }}
+Environment=DISABLE_TELEMETRY=true
+# Chat: the gateway only (invariant 1). The key is a placeholder.
+Environment=LLM_PROVIDER=generic-openai
+Environment=GENERIC_OPEN_AI_BASE_PATH={{ apps_gateway_url }}
+Environment=GENERIC_OPEN_AI_MODEL_PREF={{ apps_chat_model }}
+Environment=GENERIC_OPEN_AI_MODEL_TOKEN_LIMIT={{ apps_chat_context }}
+Environment=GENERIC_OPEN_AI_API_KEY=gateway
+# Embeddings: Ollama directly. Unset, it would download a HuggingFace model.
+Environment=EMBEDDING_ENGINE=ollama
+Environment=EMBEDDING_BASE_PATH={{ apps_embedding_url | default(apps_ollama_url) }}
+Environment=EMBEDDING_MODEL_PREF={{ apps_embedding_model }}
+Environment=EMBEDDING_MODEL_MAX_CHUNK_LENGTH=8192
+Environment=VECTOR_DB=lancedb
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

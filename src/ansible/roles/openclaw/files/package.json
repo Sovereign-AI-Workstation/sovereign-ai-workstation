@@ -1,0 +1,11 @@
+{
+  "name": "quantum-openclaw",
+  "private": true,
+  "description": "Pinned OpenClaw install for quantum (roles/openclaw). Lockfile is the supply-chain pin.",
+  "dependencies": {
+    "openclaw": "2026.10.3"
+  },
+  "allowScripts": {
+    "openclaw": true
+  }
+}

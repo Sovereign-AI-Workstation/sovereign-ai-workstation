@@ -1,0 +1,17 @@
+---
+- name: Reload user systemd
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    daemon_reload: true
+
+- name: Restart step-ca
+  # step-ca is not the perimeter itself; Caddy keeps serving its cached
+  # certificates while the CA restarts.
+  become: false
+  ansible.builtin.systemd_service:
+    name: step-ca.service
+    scope: user
+    state: restarted
+  # Dry run: the Quadlet was not written, so the generated unit does not exist.
+  when: not ansible_check_mode

@@ -1,0 +1,44 @@
+---
+- name: Pre-flight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [preflight]
+
+- name: Install
+  when: howdy_state == 'present'
+  block:
+    - name: Build dependencies
+      ansible.builtin.import_tasks: deps.yml
+      tags: [install, deps]
+
+    - name: The dlib library in a dedicated venv
+      ansible.builtin.import_tasks: venv.yml
+      tags: [install, dlib]
+
+    - name: The dlib model files
+      ansible.builtin.import_tasks: dlib_data.yml
+      tags: [install, dlib]
+
+    - name: Build and install Howdy
+      ansible.builtin.import_tasks: build.yml
+      tags: [install, build]
+
+    - name: Configuration
+      ansible.builtin.import_tasks: config.yml
+      tags: [config]
+
+    - name: PAM services
+      ansible.builtin.import_tasks: pam.yml
+      tags: [pam]
+
+    - name: Verify
+      ansible.builtin.import_tasks: verify.yml
+      tags: [verify]
+
+- name: Remove
+  ansible.builtin.import_tasks: absent.yml
+  when: howdy_state == 'absent'
+  tags: [absent]
+
+- name: Report
+  ansible.builtin.import_tasks: report.yml
+  tags: [report]

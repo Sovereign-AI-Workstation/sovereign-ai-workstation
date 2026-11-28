@@ -1,0 +1,34 @@
+---
+# Give the four binaries that load the bundled libraries their own search path,
+# replacing upstream's CI-tree RUNPATH. See defaults, "Linker isolation".
+# Re-applied on every run, so a reinstall of the .deb is healed by the next
+# `make biopass`. Until then the helper cannot load (no RUNPATH match, no
+# ld.so.conf entry), exits non-zero, and PAM falls through to the password.
+- name: Install patchelf
+  ansible.builtin.apt:
+    name: patchelf
+    state: present
+    install_recommends: false
+
+- name: Check which binaries are on disk
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: "{{ biopass_runpath_files }}"
+  register: biopass_runpath_stat
+
+- name: Read the current RUNPATH
+  ansible.builtin.command: patchelf --print-rpath {{ item.item }}
+  loop: "{{ biopass_runpath_stat.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  register: biopass_runpath_now
+  changed_when: false
+  check_mode: false
+
+- name: Point each binary at the bundled library directory only
+  ansible.builtin.command: patchelf --set-rpath {{ biopass_bundled_libdir }} {{ item.item.item }}
+  loop: "{{ biopass_runpath_now.results }}"
+  loop_control:
+    label: "{{ item.item.item }}: {{ item.stdout }}"
+  when: item.stdout != biopass_bundled_libdir
+  changed_when: true

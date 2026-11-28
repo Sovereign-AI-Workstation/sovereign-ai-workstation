@@ -1,0 +1,185 @@
+---
+# ==============================================================================
+# biopass — face (and fingerprint) authentication through PAM
+# ==============================================================================
+# Upstream: https://github.com/TickLabVN/biopass  (read 2026-10-07, tag 1.4.1)
+#
+# What the 1.4.1 .deb installs (dpkg-deb -c, 2026-10-07):
+#   /usr/bin/biopass                 Tauri GUI: enrolment and configuration
+#   /usr/bin/biopass-helper          does the work; the PAM module fork/execs it
+#   /lib/security/libbiopass_pam.so  the PAM module
+#   /usr/lib/biopass/*.so            bundled onnxruntime 1.19.2, libcamera 0.7
+#   /etc/ld.so.conf.d/biopass.conf   puts /usr/lib/biopass on the GLOBAL linker path
+#   /usr/share/pam-configs/biopass   pam-auth-update profile (Default: no)
+#   postinst: ldconfig, then download_models.sh for $SUDO_USER — unverified
+#             curl into ~/.local/share/com.ticklab.biopass/models, non-fatal
+#
+# The trust model this role is built around (auth/core/auth_config.cc,
+# model_registry.cc, pam/helper.cc at de2ffa4):
+#   - biopass-helper reads EVERYTHING that decides the outcome from the
+#     authenticating user's home: ~/.config/com.ticklab.biopass/config.yaml
+#     (thresholds, anti-spoofing on/off, ignore_services) and biopass.db, whose
+#     `models` table maps model ids to arbitrary file paths that the helper
+#     then loads into onnxruntime.
+#   - Under sudo, su, polkit or sshd the helper runs as ROOT. Anything running
+#     as operator can therefore rewrite the policy, or point it at a model of
+#     its choosing, and turn the sudo password into a camera frame. That makes
+#     a user-level compromise (an agent, a container escape, an npm postinstall)
+#     a root compromise. ignore_services lives in the same user-writable file
+#     and is not a control.
+#   - Under the KDE screen locker the PAM stack runs as the user, so the helper
+#     does too: no privilege is crossed. That is the default scope below.
+#   See Risk Register §16 and Automation/biopass-install-runbook.md.
+# ==============================================================================
+
+# present | absent. absent is the rollback: PAM lines out first, then the
+# package, the diversion and the polkit drop-in. Enrolment data in the user's
+# home is kept unless biopass_purge_user_data is also true.
+biopass_state: present
+biopass_purge_user_data: false
+
+biopass_repo: TickLabVN/biopass
+# Pins come from inventory/host_vars/quantum.yml (biopass_version,
+# biopass_deb_sha256, biopass_model_sha256). Empty = the role refuses to run.
+biopass_version: ""
+biopass_deb_sha256: ""
+biopass_model_sha256: {}
+biopass_release_base: "https://github.com/{{ biopass_repo }}/releases/download/{{ biopass_version }}"
+biopass_deb_name: "biopass_{{ biopass_version }}_amd64.deb"
+biopass_cache_dir: /var/cache/biopass
+
+# The .deb's Depends (control file, 1.4.1). Preflight simulates installing them
+# so an unresolvable name is reported before dpkg sees the package. They are
+# Debian names: libturbojpeg0 does not exist on noble, the series upstream
+# builds on, but does on resolute (packages.ubuntu.com, 2026-10-07).
+biopass_apt_depends: [curl, fprintd, libwebkit2gtk-4.1-0, libturbojpeg0, libgtk-3-0]
+# Installed alongside the package. v4l-utils gives v4l2-ctl, which is how the
+# BRIO's RGB and IR nodes are told apart during enrolment (runbook §4). Left
+# installed by biopass_state=absent: a general tool, not part of Biopass.
+biopass_extra_packages: [v4l-utils]
+
+# fprintd Recommends libpam-fprintd, whose pam-auth-update profile enables
+# fingerprint auth in common-auth — i.e. in sudo. Never pulled in by this role.
+biopass_install_recommends: false
+
+# --- The enrolling user -------------------------------------------------------
+# Models and config live in this user's home, by upstream design.
+biopass_user: "{{ admin_user }}"
+biopass_user_data_rel: .local/share/com.ticklab.biopass
+biopass_user_config_rel: .config/com.ticklab.biopass
+
+# --- PAM scope ----------------------------------------------------------------
+# Services whose /etc/pam.d/<name> gets
+#   auth sufficient /lib/security/libbiopass_pam.so
+# before its first auth rule. `sufficient` means a face match ends the auth
+# stack and anything else (no face, no config, timeout) falls through to the
+# password. The module is named by ABSOLUTE path: Ubuntu's libpam searches
+# /usr/lib/x86_64-linux-gnu/security, not /lib/security where the .deb puts it.
+#
+#   kde   — the Plasma screen locker. Runs as the user: privilege-neutral, and a
+#           second unlock path for Risk Register §13 (Bluetooth keyboard absent
+#           at the lock screen).
+#   sddm  — the greeter. Runs as root but only ever logs in the same user whose
+#           home holds the policy; privilege-neutral. Off by default because a
+#           face login does not hand pam_kwallet a password, so KWallet (and
+#           anything keyed off the login password) stays locked.
+biopass_pam_services: [kde]
+
+# Allowed without the risk flag. Anything else in biopass_pam_services
+# (sudo, sudo-i, su, polkit-1, sshd, login, common-auth, ...) is refused unless
+# biopass_accept_root_escalation_risk is true — see the header.
+biopass_pam_services_unprivileged: [kde, sddm]
+
+# Services the role may CREATE when /etc/pam.d/<name> is absent. Kubuntu 26.04
+# ships no /etc/pam.d/kde (measured on quantum 2026-10-07), so kscreenlocker's
+# PAM calls fall back to /etc/pam.d/other. The created file is `other`'s four
+# common-* includes plus the Biopass line — identical behaviour for the
+# password path. Only done when `other` is exactly those includes; refused
+# otherwise. Removed again by biopass_state=absent.
+biopass_pam_create_from_other: [kde]
+biopass_pam_other_expected:
+  - "@include common-auth"
+  - "@include common-account"
+  - "@include common-password"
+  - "@include common-session"
+biopass_pam_created_marker: "created by ansible: biopass"
+biopass_accept_root_escalation_risk: false
+
+biopass_pam_module: /lib/security/libbiopass_pam.so
+biopass_pam_marker: "managed by ansible: biopass"
+biopass_pam_line: "auth\tsufficient\t{{ biopass_pam_module }}\t# {{ biopass_pam_marker }}"
+
+# The .deb's pam-auth-update profile is diverted to a name pam-auth-update does
+# not read, so neither an interactive `pam-auth-update` nor a later package
+# upgrade can put Biopass into common-auth (and so into sudo) behind this role.
+biopass_pam_profile: /usr/share/pam-configs/biopass
+biopass_pam_profile_diverted: /usr/share/pam-configs/biopass.ansible-disabled
+
+# --- IR emitter (linux-enable-ir-emitter) ------------------------------------
+# Biopass reads the IR node but does not drive the emitter (docs/IR camera.md).
+# Many UVC IR cameras, the BRIO among them, leave it off unless a vendor
+# extension-unit control is set. linux-enable-ir-emitter finds that control
+# interactively (`configure`, run once by the user, cannot be declared) and
+# re-applies it (`run`).
+#   https://github.com/EmixamPP/linux-enable-ir-emitter (read 2026-10-07)
+# 7.0.0-beta2, not the 6.1.2 Biopass's doc names: upstream's README now directs
+# users to 7.0; it keys the device by /dev/v4l/by-id (6.x used /dev/videoN, and
+# enumeration is not stable on quantum); single static-ish binary, no unit.
+#
+# `run` is wired into the same PAM services as Biopass, directly ahead of it, as
+#   auth optional pam_exec.so quiet <bin> run --config <user config>
+# — upstream's documented Howdy integration. It re-arms the emitter on every
+# unlock, so USB re-enumeration, replug and suspend cannot leave it off.
+# `optional`: if the tool fails (no config yet, camera gone) PAM ignores it and
+# Biopass simply fails its IR check, falling through to the password. Measured
+# in the container: missing config -> exit 1 in 0.2 s.
+# Under `kde` this runs as the user, against the user's own config.
+biopass_ir_emitter: true
+biopass_ir_emitter_tag: ""        # pins in host_vars
+biopass_ir_emitter_asset: ""
+biopass_ir_emitter_sha256: ""
+biopass_ir_emitter_version_string: ""   # what `--version` must print
+biopass_ir_emitter_bin: /usr/local/bin/linux-enable-ir-emitter
+biopass_ir_emitter_config_rel: .config/linux-enable-ir-emitter.toml
+biopass_ir_emitter_marker: "managed by ansible: biopass-ir"
+# biopass_user_home is resolved in models.yml, which runs before pam.yml.
+biopass_ir_emitter_config: "{{ biopass_user_home }}/{{ biopass_ir_emitter_config_rel }}"
+biopass_ir_pam_line: >-
+  {{ ['auth', 'optional',
+      'pam_exec.so quiet ' ~ biopass_ir_emitter_bin ~ ' run --config ' ~ biopass_ir_emitter_config,
+      '# ' ~ biopass_ir_emitter_marker] | join(biopass_tab) }}
+# A real tab (double-quoted YAML). A '\t' inside the Jinja above would be kept
+# literally — the same trap as the '\n' found in the container on 2026-10-07.
+biopass_tab: "\t"
+
+# --- polkit -------------------------------------------------------------------
+# docs/Polkit.md: a drop-in that opens the camera and the user's home to
+# polkit-agent-helper@.service. Only written when polkit-1 is in scope, which
+# itself needs the risk flag.
+biopass_polkit_dropin: /etc/systemd/system/polkit-agent-helper@.service.d/biopass.conf
+
+# --- Linker isolation ---------------------------------------------------------
+# The .deb's /etc/ld.so.conf.d/biopass.conf publishes the bundled
+# libcamera.so.0.7 / libcamera-base.so.0.7 (built from v0.7.0) and
+# libonnxruntime.so.1 to every process. Resolute ships its own libcamera 0.7
+# (/usr/lib/x86_64-linux-gnu, measured on quantum 2026-10-07), so pipewire and
+# the KDE camera stack would get whichever copy ld.so.cache lists first.
+#
+# Instead: the file is diverted out of ld.so.conf.d, and the four binaries that
+# load these libraries get RUNPATH=/usr/lib/biopass (patchelf). Their shipped
+# RUNPATH is upstream's CI tree, /home/runner/work/biopass/..., searched before
+# the system paths — rewriting it also closes that injection path.
+# dpkg --verify biopass will report these four files as modified; that is this.
+biopass_bundled_libdir: /usr/lib/biopass
+biopass_ldconf: /etc/ld.so.conf.d/biopass.conf
+# Must NOT end in .conf: ld.so.conf includes ld.so.conf.d/*.conf.
+biopass_ldconf_diverted: /etc/ld.so.conf.d/biopass.conf.ansible-disabled
+biopass_runpath_files:
+  - /usr/bin/biopass-helper
+  - /usr/lib/biopass/libbiopass_as.so
+  - /usr/lib/biopass/libbiopass_det.so
+  - /usr/lib/biopass/libbiopass_reg.so
+
+biopass_diversions:
+  - {path: "{{ biopass_pam_profile }}", divert: "{{ biopass_pam_profile_diverted }}"}
+  - {path: "{{ biopass_ldconf }}", divert: "{{ biopass_ldconf_diverted }}"}

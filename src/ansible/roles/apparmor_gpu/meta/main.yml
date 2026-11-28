@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: Valdemar Lemche
+  license: "proprietary"
+  role_name: apparmor_gpu
+  description: >-
+    One AppArmor abstraction for AMD GPU compute access (KFD, DRM render
+    nodes, sysfs topology). Included by every profile that drives the GPU:
+    ollama, the ROCm tools, and later LM Studio and ComfyUI.
+  min_ansible_version: "2.16"
+dependencies: []

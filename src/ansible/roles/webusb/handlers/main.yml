@@ -1,0 +1,20 @@
+---
+- name: Reload udev rules
+  ansible.builtin.command: udevadm control --reload
+  changed_when: true
+  listen: webusb-udev
+
+# change, not add: re-evaluates permissions on present devices without
+# re-running add-only rules (the Corsair autosuspend rule is ACTION=="add").
+- name: Re-apply rules to attached USB and hidraw devices
+  ansible.builtin.command: >-
+    udevadm trigger --action=change
+    --subsystem-match=usb --subsystem-match=hidraw
+  changed_when: true
+  when: webusb_trigger | bool
+  listen: webusb-udev
+
+- name: Wait for udev to settle
+  ansible.builtin.command: udevadm settle --timeout=10
+  changed_when: false
+  listen: webusb-udev

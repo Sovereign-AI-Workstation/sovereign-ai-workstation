@@ -1,0 +1,36 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# openclaw-ctl — run the OpenClaw CLI as {{ openclaw_user }}, with the gateway token,
+# inside the same egress fence as the gateway (ADR-0001 A3, A9).
+#
+#   sudo openclaw-ctl health
+#   sudo openclaw-ctl automations list
+#   sudo openclaw-ctl automations run <id>
+#   sudo openclaw-ctl security audit
+#
+# The CLI reads the token the way the gateway does, from {{ openclaw_credential_file }}
+# as {{ openclaw_user }}; it is never printed, exported or put on a command line.
+# Status: UNTESTED on quantum.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || exec sudo -- "$0" "$@"
+tty_flag=(--pipe)
+[[ -t 0 && -t 1 ]] && tty_flag=(--pty)
+exec systemd-run --quiet --wait --collect --service-type=exec "${tty_flag[@]}" \
+  --uid={{ openclaw_user }} --gid={{ openclaw_group }} \
+  -p WorkingDirectory={{ openclaw_home }} \
+  -p UMask=0027 \
+  -p IPAddressDeny=any \
+  -p "IPAddressAllow={{ openclaw_ip_allow | join(' ') }}" \
+  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes \
+  -p ReadWritePaths={{ openclaw_home }} \
+  -p NoNewPrivileges=yes \
+  --setenv=HOME={{ openclaw_home }} \
+  --setenv=PATH={{ openclaw_prefix }}/node/bin:/usr/bin:/bin \
+  --setenv=OPENCLAW_STATE_DIR={{ openclaw_state_dir }} \
+  --setenv=OPENCLAW_CONFIG_PATH={{ openclaw_config_path }} \
+  --setenv=OPENCLAW_CONFIG_READONLY=1 \
+  --setenv=OPENCLAW_OFFLINE=1 \
+  --setenv=OPENCLAW_NO_AUTO_UPDATE=1 \
+  --setenv=DO_NOT_TRACK=1 \
+  --setenv=NO_COLOR=1 \
+  -- {{ openclaw_node_bin }} {{ openclaw_entry }} "$@"

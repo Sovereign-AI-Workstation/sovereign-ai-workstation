@@ -1,0 +1,79 @@
+---
+# One pool (libvirt_pool). virsh rather than community.libvirt: no extra
+# collection and no libvirt-python in the module interpreter.
+- name: "Read pool {{ libvirt_pool.name }}"
+  ansible.builtin.command:
+    argv: [virsh, -c, "{{ libvirt_uri }}", pool-dumpxml, --inactive, "{{ libvirt_pool.name }}"]
+  register: libvirt_pool_xml
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Record pool {{ libvirt_pool.name }}"
+  ansible.builtin.set_fact:
+    libvirt_pool_exists: "{{ libvirt_pool_xml.rc == 0 }}"
+    libvirt_pool_path: "{{ (libvirt_pool_xml.stdout | regex_search('<path>([^<]*)</path>', '\\1') | default([''], true)) | first }}"
+
+- name: "Redefine a pool that points elsewhere: {{ libvirt_pool.name }}"
+  when: libvirt_pool_exists | bool and libvirt_pool_path != libvirt_pool.path
+  block:
+    - name: "Count volumes in {{ libvirt_pool_path }}"
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", vol-list, --name, "{{ libvirt_pool.name }}"]
+      register: libvirt_pool_vols
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Refuse to move a pool that holds volumes
+      ansible.builtin.assert:
+        that: (libvirt_pool_vols.stdout_lines | default([]) | reject('equalto', '') | list | length) == 0
+        fail_msg: >-
+          Pool {{ libvirt_pool.name }} is at {{ libvirt_pool_path }} and holds
+          {{ libvirt_pool_vols.stdout_lines | reject('equalto', '') | join(', ') }}.
+          Move those images to {{ libvirt_pool.path }} by hand (guests off), then run again.
+        quiet: true
+
+    - name: "Stop pool {{ libvirt_pool.name }}"
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", pool-destroy, "{{ libvirt_pool.name }}"]
+      register: libvirt_pool_destroy
+      changed_when: libvirt_pool_destroy.rc == 0
+      failed_when: false
+
+    - name: "Undefine pool {{ libvirt_pool.name }}"
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", pool-undefine, "{{ libvirt_pool.name }}"]
+      changed_when: true
+
+- name: "Define pool: {{ libvirt_pool.name }} -> {{ libvirt_pool.path }}"
+  ansible.builtin.command:
+    argv: [virsh, -c, "{{ libvirt_uri }}", pool-define-as, --name, "{{ libvirt_pool.name }}",
+           --type, dir, --target, "{{ libvirt_pool.path }}"]
+  changed_when: true
+  when: not (libvirt_pool_exists | bool) or libvirt_pool_path != libvirt_pool.path
+
+- name: "Read pool state: {{ libvirt_pool.name }}"
+  ansible.builtin.command:
+    argv: [virsh, -c, "{{ libvirt_uri }}", pool-info, "{{ libvirt_pool.name }}"]
+  register: libvirt_pool_info
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: "Autostart pool {{ libvirt_pool.name }}"
+  ansible.builtin.command:
+    argv: [virsh, -c, "{{ libvirt_uri }}", pool-autostart, "{{ libvirt_pool.name }}"]
+  changed_when: true
+  when: libvirt_pool_info.stdout is not search('Autostart:\s+yes')
+
+- name: "Start pool {{ libvirt_pool.name }}"
+  ansible.builtin.command:
+    argv: [virsh, -c, "{{ libvirt_uri }}", pool-start, "{{ libvirt_pool.name }}"]
+  changed_when: true
+  when: libvirt_pool_info.stdout is not search('State:\s+running')
+
+- name: "Refresh pool {{ libvirt_pool.name }}"
+  ansible.builtin.command:
+    argv: [virsh, -c, "{{ libvirt_uri }}", pool-refresh, "{{ libvirt_pool.name }}"]
+  changed_when: false

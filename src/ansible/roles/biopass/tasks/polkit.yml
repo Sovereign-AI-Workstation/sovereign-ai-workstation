@@ -1,0 +1,30 @@
+---
+# docs/Polkit.md. polkit-agent-helper@.service is sandboxed away from the camera
+# and the home directory, so Biopass cannot work there without this. Only
+# written when polkit-1 is in scope, which preflight allows only with
+# biopass_accept_root_escalation_risk. Otherwise it is kept absent.
+- name: Create the polkit-agent-helper drop-in directory
+  ansible.builtin.file:
+    path: "{{ biopass_polkit_dropin | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: "'polkit-1' in biopass_pam_services"
+
+- name: Open the camera and the home directory to polkit-agent-helper
+  ansible.builtin.template:
+    src: polkit-agent-helper-biopass.conf.j2
+    dest: "{{ biopass_polkit_dropin }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: "'polkit-1' in biopass_pam_services"
+  notify: [biopass-daemon-reload, biopass-restart-polkit]
+
+- name: Keep the polkit drop-in absent when polkit is out of scope
+  ansible.builtin.file:
+    path: "{{ biopass_polkit_dropin }}"
+    state: absent
+  when: "'polkit-1' not in biopass_pam_services"
+  notify: [biopass-daemon-reload, biopass-restart-polkit]

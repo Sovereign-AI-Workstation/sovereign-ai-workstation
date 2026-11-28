@@ -1,0 +1,553 @@
+---
+# storage-and-groups.yml
+# Shared-access identity and mount options for /srv/projects and /srv/corpora.
+# Target OS: Kubuntu 26.04 LTS (bare metal, host `quantum`).
+#
+# Known limitation: --check cannot verify the identity section. Ansible check
+# mode reports group and user creation as changed without performing it, so any
+# task that then references the group or the user by name fails. Those tasks are
+# skipped under --check and a debug line states what a real run would do. The
+# fstab tasks are unaffected: they carry the numeric gid, not the group name,
+# which is why the gid is pinned in vars.
+#
+# Status: pre-flight block exercised with --check --diff on quantum
+#         2026-09-27; a check-mode defect in the serial assertions was found
+#         and fixed (see the note on that task). Nothing past the apply guard
+#         has ever run. Run: ansible-playbook -K --check --diff, then add
+#         -e confirm_apply=true.
+#
+# WHAT THIS DOES NOT DO
+#   It never creates, deletes, resizes or relabels a partition. Both target
+#   volumes are populated (/srv/projects holds the vault and ~147 GiB of model
+#   weights; /srv/corpora is 54% full), Timeshift is not installed and no
+#   restore has ever been tested (Review D12). Partitioning here would be an
+#   unrecoverable operation. The pre-flight block instead ASSERTS the expected
+#   layout by disk serial and fails closed if the host does not match.
+#
+# WHY GROUP ACCESS IS A MOUNT OPTION HERE
+#   Both volumes are ntfs3 with synthetic permissions: every inode reports the
+#   uid/gid given at mount time and a mode derived from fmask/dmask. chgrp and
+#   chmod return EPERM. There are no POSIX ACLs in this mode, so access is
+#   volume-wide and cannot be refined per directory — that granularity stays
+#   with systemd ReadWritePaths and AppArmor.
+#
+# COUPLED CHANGES THAT MUST LAND IN THE SAME COMMIT (Invariant 7)
+#   1. sovereign-workstation-setup.yml, "Deploy Hardened systemd Service Unit
+#      for Ollama": OLLAMA_MODELS must become /srv/projects/models and User
+#      must become ollama, with SupplementaryGroups=quantum render and
+#      ReadWritePaths=/srv/projects/models. That unit change without this
+#      playbook leaves the daemon unable to write its store.
+#   2. /etc/apparmor.d/usr.local.bin.ollama permits neither /usr/local/lib/ollama,
+#      /opt/rocm nor the Ollama home. The unit change without the profile gives
+#      a confined daemon with no GPU.
+#   3. sovereign-workstation-setup.yml, "Establish FHS-Compliant Storage
+#      Mounting Points": that task sets owner/group/mode on /srv/projects and
+#      /srv/corpora with ansible.builtin.file. On a mounted ntfs3 volume the
+#      chown fails with EPERM. Drop those two entries from fhs_mounts or guard
+#      them with a mountpoint check.
+#
+# APPLYING IS A REBOOT, NOT A REMOUNT
+#   ntfs3 does not reliably apply changed uid/gid/fmask/dmask on
+#   `mount -o remount`. The alternative is umount + mount, which requires
+#   nothing to hold the mount: Ollama, LM Studio, ComfyUI, Obsidian, the
+#   Filesystem MCP container and ai-obsidian-sync all do. This playbook writes
+#   and validates fstab, attempts a remount, reads the options back, and says
+#   plainly whether a reboot is still required. It never forces a umount.
+#
+# Run with:
+#   sudo -v                                    # cache credentials first
+#   ansible-playbook --check --diff storage-and-groups.yml -e confirm_apply=true
+#   ansible-playbook storage-and-groups.yml -e confirm_apply=true
+#
+# Run `sudo -v` first. This is not optional on this host, and it is not
+# specific to this playbook — it applies to every playbook in src/.
+#
+# CAUSE: Kubuntu 26.04 ships sudo-rs, not the classic sudo. sudo-rs does not
+# replace the password prompt given with -p; it WRAPS it and prints its own
+# prompt after it. Ansible's become plugin matches on the exact prompt string
+# it passed, so it never matches and times out whenever sudo actually has to
+# ask. The live error on quantum 2026-09-27 was character-for-character the
+# string in ansible/ansible#85837:
+#
+#   [sudo: [sudo via ansible, key=...] password:] Password:
+#
+# Upstream: trifectatechfoundation/sudo-rs#1461 and ansible/ansible#85837.
+# Reported unresolved upstream in sudo-rs 0.2.8 and 0.2.12; an Ansible-side fix
+# was in progress. Installed here: sudo-rs 0.2.13-0ubuntu1.2, confirmed still
+# affected by the live failure on 2026-09-27. Re-test after any sudo-rs or
+# ansible-core upgrade: `sudo -k` then a -K run should stop timing out once
+# either side ships the fix.
+#
+# WORKAROUND, in preference order:
+#   1. `sudo -v` before the playbook. Cached credentials mean sudo never
+#      prompts, so there is no prompt to mismatch. Costs nothing, changes no
+#      system state, works with or without -K.
+#   2. SUDO_PROMPT="" in the environment (sudo-rs 0.2.5+). Untested here.
+#   3. Replacing sudo-rs with classic sudo. The sudo package only Recommends
+#      sudo-rs and the two do not coexist cleanly — not worth it for this.
+#
+# Two earlier diagnoses were tested and FALSIFIED, recorded so nobody retries
+# them: a second PAM factor (no pam_fprintd/pam_u2f/pam_faillock in
+# /etc/pam.d/sudo or common-auth), and a sudoers passprompt override
+# (`grep -rn passprompt /etc/sudoers /etc/sudoers.d/` is empty).
+#
+# NOTE: sovereign-workstation-setup.yml's header still says
+# `ansible-playbook -K sovereign-workstation-setup.yml`. That instruction is
+# broken on this host for the same reason and needs the same correction.
+#
+# NEVER pass the password as -e ansible_become_pass=... — it lands in shell
+# history, which Invariant 4 forbids.
+#
+#   sudo -v
+#   ansible-playbook --check --diff storage-and-groups.yml -e confirm_apply=true
+#   ansible-playbook storage-and-groups.yml -e confirm_apply=true
+
+- name: Configure shared-access identity and mount options for /srv volumes
+  hosts: localhost
+  connection: local
+  become: true
+
+  vars:
+    # Guard: nothing is written unless this is passed on the command line.
+    confirm_apply: false
+
+    # --- Identity -----------------------------------------------------------
+    # Fixed gid so the number is stable across rebuilds and matches the fstab
+    # lines below, which must carry the number rather than the name.
+    quantum_group: quantum
+    quantum_gid: 6000
+
+    # Accounts needing write access to these volumes under their OWN uid.
+    # operator (uid 1000) is deliberately absent: the mount's uid= makes it the
+    # owner of every inode, so it already has write access and membership would
+    # add nothing. Add an account here only with a written reason.
+    quantum_members:
+      - ollama
+
+    # Boundary and secret-holding services. None of them touch these volumes,
+    # and group write on /srv/projects is code execution while H1 stands
+    # (noexec absent). Encoded as an assertion, not a comment.
+    quantum_forbidden_members:
+      - caddy
+      - step-ca
+      - sovereign-ai-gateway
+      - llm-hasher
+      - databunker
+      - presidio
+      - root
+
+    # The uid that owns every inode on both volumes. Keep at 1000 (operator)
+    # unless you are prepared to audit every consumer of these paths.
+    owner_uid: 1000
+
+    # --- Mount options ------------------------------------------------------
+    # 0002/0113 -> dirs 0775, files 0664: group write, no execute bit.
+    # 0022/0133 -> dirs 0755, files 0644: the state as tightened 2026-09-27.
+    shared_dmask: "0002"
+    shared_fmask: "0113"
+
+    # H1. Left false so this playbook preserves the live state and changes only
+    # what it claims to change. Setting it true closes H1 and Risk Register §15,
+    # and breaks anything executed in place under /srv/projects: a venv's
+    # bin/python, node_modules binaries, DevPod workspaces. Move those to ext4
+    # first (Review line 225 recommends it for unrelated reasons), then flip
+    # this. /srv/corpora keeps noexec unconditionally.
+    projects_noexec: false
+
+    # H7, and the bare `15` on LABEL=backups. Independent of the group work.
+    fix_fstab_defects: true
+
+    # --- Expected layout, by serial (Operator Reference §2) -----------------
+    # Device letters shifted on 2026-09-27. Never assert on /dev/sdX.
+    expected_volumes:
+      - { label: "Projects", serial: "NVME1-SERIAL" }
+      - { label: "Corpora",  serial: "HDD0-SERIAL" }
+      - { label: "lancedb",  serial: "SSD0-SERIAL" }
+      - { label: "backups",  serial: "HDD1-SERIAL" }
+
+    shared_mounts:
+      - /srv/projects
+      - /srv/corpora
+
+    # Per-volume apply switches. Pre-flight always inspects both; these decide
+    # which ones get their fstab line rewritten and remounted.
+    #
+    # /srv/corpora is the canary. Measured on quantum 2026-09-27: nothing holds
+    # it, while /srv/projects is held by ~26 processes. So corpora can take a
+    # real umount/mount cycle now, which is the only way to learn whether ntfs3
+    # actually applies the new gid and masks on this kernel — before betting a
+    # reboot on the volume that carries the vault.
+    #
+    #   ansible-playbook -K storage-and-groups.yml \
+    #     -e confirm_apply=true -e apply_projects=false
+    apply_projects: true
+    apply_corpora: true
+
+    target_mounts: >-
+      {{ (['/srv/projects'] if apply_projects | bool else [])
+         + (['/srv/corpora'] if apply_corpora | bool else []) }}
+
+    backup_dir: "/var/backups/pre-storage-groups-{{ ansible_date_time.date }}"
+
+  tasks:
+
+    # ======================================================================
+    # 0. Pre-flight. Read-only. Fails closed.
+    # ======================================================================
+    - name: Assert the expected distribution
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution in ['Ubuntu', 'Kubuntu']
+        fail_msg: >-
+          Refusing to run: this playbook encodes mount options and disk serials
+          for the host `quantum` only.
+        quiet: true
+      tags: [preflight]
+
+    - name: Assert no boundary service was added to the shared group
+      ansible.builtin.assert:
+        that:
+          - quantum_members | intersect(quantum_forbidden_members) | length == 0
+        fail_msg: >-
+          Refusing to run: {{ quantum_members | intersect(quantum_forbidden_members) | join(', ') }}
+          must not hold write access to /srv/projects. While H1 stands, a write
+          into the vault is code execution (Risk Register §15). If this is
+          intended, remove the account from quantum_forbidden_members and record
+          why in an ADR first.
+        quiet: true
+      tags: [preflight]
+
+    - name: Resolve each expected LABEL to the serial of the disk behind it
+      # check_mode: false is load-bearing. This command is read-only, and its
+      # output is what the assertions below compare against. Without it,
+      # --check skips the command, the registered result carries an empty
+      # stdout, and every assertion fails with a spurious "the storage layout
+      # has changed" — which is exactly what happened on the first --check run
+      # (2026-09-27). failed_when: false so a missing label produces a clear
+      # assertion message rather than a raw shell failure.
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          dev="$(blkid -L '{{ item.label }}')"
+          parent="$(lsblk -no PKNAME "$dev" | sed '/^$/d' | head -1)"
+          lsblk -dno SERIAL "/dev/${parent}" | tr -d '[:space:]'
+      register: volume_serials
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      loop: "{{ expected_volumes }}"
+      loop_control:
+        label: "{{ item.label }}"
+      tags: [preflight]
+
+    - name: Assert every expected LABEL resolves to a disk
+      ansible.builtin.assert:
+        that:
+          - item.rc == 0
+          - item.stdout | length > 0
+        fail_msg: >-
+          Could not resolve LABEL={{ item.item.label }} to a disk serial
+          (rc={{ item.rc }}). stderr: {{ item.stderr | default('') | trim }}.
+          Either that volume is not present, or blkid lacked privileges —
+          this playbook needs -K.
+        quiet: true
+      loop: "{{ volume_serials.results }}"
+      loop_control:
+        label: "{{ item.item.label }}"
+      tags: [preflight]
+
+    - name: Assert every LABEL still sits on the disk it is supposed to
+      ansible.builtin.assert:
+        that:
+          - item.stdout == item.item.serial
+        fail_msg: >-
+          LABEL={{ item.item.label }} resolves to a disk with serial
+          '{{ item.stdout }}', expected '{{ item.item.serial }}'. The storage
+          layout has changed. Re-verify Operator Reference §2 and update
+          expected_volumes before running this playbook.
+        quiet: true
+      loop: "{{ volume_serials.results }}"
+      loop_control:
+        label: "{{ item.item.label }}"
+      tags: [preflight]
+
+    - name: Find out what currently holds the shared mounts
+      # fuser -m inspects the filesystem, not the directory tree. `lsof +D`
+      # would stat all ~147 GiB of it.
+      ansible.builtin.command:
+        argv: ["fuser", "-m", "{{ item }}"]
+      register: mount_holders
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      loop: "{{ shared_mounts }}"
+      tags: [preflight]
+
+    - name: Report the holders, because they decide remount versus reboot
+      # fuser writes the access flags to stderr and the PIDs to stdout. Only
+      # stdout is counted here.
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.item }}: {{ item.stdout | default('') | split | length }}
+          process(es) hold this mount.
+          {{ 'Free — a umount/mount cycle can apply new options now.'
+             if (item.stdout | default('') | trim | length) == 0
+             else 'Held — new mount options need a reboot. `fuser -mv ' ~ item.item
+                  ~ '` names them; some may be your own shells and editors.' }}
+      loop: "{{ mount_holders.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [preflight]
+
+    - name: Stop here unless the apply guard was passed
+      ansible.builtin.assert:
+        that:
+          - confirm_apply | bool
+        fail_msg: >-
+          Pre-flight passed. Re-run with -e confirm_apply=true to write changes,
+          or with --check --diff to see them first.
+        quiet: true
+      tags: [preflight]
+
+    # ======================================================================
+    # 1. Back up what this playbook edits (D12: no snapshot tool exists)
+    # ======================================================================
+    # NOTE: gating these out of check mode is what let the findmnt bug below
+    # reach a real run unseen — --check never exercised them. Anything gated on
+    # `not ansible_check_mode` is untested until the first live run, so keep
+    # such tasks trivial and non-fatal.
+    #
+    # The three backup tasks are skipped under --check. In check mode the
+    # directory above is reported as created but is not, so the copies below
+    # fail with "Destination directory ... does not exist" and the run never
+    # reaches the fstab diff, which is the only reason to run --check at all.
+    # Observed on quantum 2026-09-27. There is nothing to protect in a dry run.
+    - name: Note that backups are skipped in check mode
+      ansible.builtin.debug:
+        msg: >-
+          Check mode: skipping the fstab/group/passwd backup. A real run writes
+          them to {{ backup_dir }} before touching anything.
+      when: ansible_check_mode
+      tags: [backup]
+
+    - name: Create the pre-change backup directory
+      when: not ansible_check_mode
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      tags: [backup]
+
+    - name: Copy fstab, group and passwd aside before editing
+      when: not ansible_check_mode
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ backup_dir }}/{{ item | basename }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - /etc/fstab
+        - /etc/group
+        - /etc/passwd
+      tags: [backup]
+
+    - name: Record the live mount options alongside the backup
+      # findmnt takes at most ONE positional path. Given two it reads them as
+      # source and target; given four it matches nothing and exits 1 with no
+      # output, which is exactly how this task failed on 2026-09-27. Call it
+      # once per mount instead.
+      #
+      # This record is informational only. failed_when: false so a missing
+      # mount or an unwritable path can never abandon a run midway and leave
+      # the change half applied.
+      when: not ansible_check_mode
+      ansible.builtin.shell:
+        cmd: |
+          for m in /srv/projects /srv/corpora /var/lib/lancedb /var/backups; do
+              printf '%s\t' "$m"
+              findmnt -no SOURCE,FSTYPE,OPTIONS "$m" || echo "(not mounted)"
+          done > '{{ backup_dir }}/findmnt-before.txt'
+      changed_when: true
+      failed_when: false
+      tags: [backup]
+
+    # ======================================================================
+    # 2. Identity
+    # ======================================================================
+    - name: Create the shared access group with a fixed gid
+      ansible.builtin.group:
+        name: "{{ quantum_group }}"
+        gid: "{{ quantum_gid }}"
+        system: true
+        state: present
+      tags: [identity]
+
+    - name: Ensure the Ollama service account exists
+      # Idempotent with the same task in sovereign-workstation-setup.yml.
+      # append: true so neither playbook strips the other's groups.
+      ansible.builtin.user:
+        name: ollama
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+        home: /var/lib/ollama
+        groups: "render,video"
+        append: true
+        state: present
+      tags: [identity]
+
+    # Check mode cannot validate a create-then-reference chain: the group task
+    # above reports changed without creating anything, so this task fails with
+    # "Group quantum does not exist" (observed 2026-09-27). The same applies to
+    # the directory below, which resolves owner/group by name. Both are gated,
+    # and both are one-module tasks — trivial enough that skipping them in a
+    # dry run costs little, unlike the shell task in the backup section.
+    #
+    # check_mode: false on the group task would make --check pass by actually
+    # creating the group. That is a real state change during a dry run, so no.
+    - name: State what membership a real run would add
+      ansible.builtin.debug:
+        msg: >-
+          Check mode: would add {{ quantum_members | join(', ') }} to
+          {{ quantum_group }} (gid {{ quantum_gid }}), and set
+          /var/lib/ollama owner ollama:ollama mode 0750.
+      when: ansible_check_mode
+      tags: [identity]
+
+    - name: Add the service accounts that need write access to the group
+      when: not ansible_check_mode
+      ansible.builtin.user:
+        name: "{{ item }}"
+        groups: "{{ quantum_group }}"
+        append: true
+      loop: "{{ quantum_members }}"
+      tags: [identity]
+
+    - name: Give the Ollama service account a home outside the shared volumes
+      when: not ansible_check_mode
+      # Ollama derives its keypair path from HOME. With ProtectHome set in the
+      # unit it needs a real writable directory of its own, or the key is
+      # regenerated on every boot.
+      ansible.builtin.file:
+        path: /var/lib/ollama
+        state: directory
+        owner: ollama
+        group: ollama
+        mode: "0750"
+      tags: [identity]
+
+    # ======================================================================
+    # 3. fstab. Declarative full-line replacement, validated before install.
+    # ======================================================================
+    - name: Set the mount options for /srv/projects
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^\s*LABEL=Projects\s'
+        line: >-
+          LABEL=Projects /srv/projects ntfs3
+          rw,noatime,uid={{ owner_uid }},gid={{ quantum_gid }},dmask={{ shared_dmask }},fmask={{ shared_fmask }}{{ ',noexec' if projects_noexec | bool else '' }},nofail,x-systemd.device-timeout=15s
+          0 0
+        state: present
+        validate: "findmnt --verify --tabfile %s"
+      when: apply_projects | bool
+      tags: [fstab]
+
+    - name: Set the mount options for /srv/corpora
+      # noexec is unconditional here: nothing under /srv/corpora is ever run.
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^\s*LABEL=Corpora\s'
+        line: >-
+          LABEL=Corpora /srv/corpora ntfs3
+          rw,noatime,noexec,uid={{ owner_uid }},gid={{ quantum_gid }},dmask={{ shared_dmask }},fmask={{ shared_fmask }},nofail,x-systemd.device-timeout=15s
+          0 0
+        state: present
+        validate: "findmnt --verify --tabfile %s"
+      when: apply_corpora | bool
+      tags: [fstab]
+
+    - name: Align the lancedb entry with its siblings (H7)
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^\s*LABEL=lancedb\s'
+        line: >-
+          LABEL=lancedb /var/lib/lancedb ext4
+          rw,noatime,nofail,x-systemd.device-timeout=15s
+          0 2
+        state: present
+        validate: "findmnt --verify --tabfile %s"
+      when: fix_fstab_defects | bool
+      tags: [fstab]
+
+    - name: Write the backups device timeout with a unit
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^\s*LABEL=backups\s'
+        line: >-
+          LABEL=backups /var/backups ext4
+          rw,noatime,nofail,x-systemd.device-timeout=15s
+          0 2
+        state: present
+        validate: "findmnt --verify --tabfile %s"
+      when: fix_fstab_defects | bool
+      tags: [fstab]
+
+    - name: Re-verify the installed fstab as a whole
+      ansible.builtin.command:
+        argv: ["findmnt", "--verify"]
+      register: fstab_verify
+      changed_when: false
+      # A skipped task (check mode) registers no rc; default it.
+      failed_when: fstab_verify.rc | default(0) != 0
+      tags: [fstab]
+
+    - name: Reload systemd so the generated .mount units match the new fstab
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      tags: [fstab]
+
+    # ======================================================================
+    # 4. Verification. ntfs3 may accept a remount and ignore the new uid/gid
+    #    and masks, so the options are read back rather than assumed.
+    # ======================================================================
+    - name: Attempt a remount of both shared volumes
+      ansible.builtin.command:
+        argv: ["mount", "-o", "remount", "{{ item }}"]
+      register: remount_result
+      changed_when: remount_result.rc | default(1) == 0
+      failed_when: false
+      loop: "{{ target_mounts }}"
+      tags: [verify]
+
+    - name: Read back the live mount options
+      ansible.builtin.command:
+        argv: ["findmnt", "-no", "OPTIONS", "{{ item }}"]
+      register: options_after
+      changed_when: false
+      loop: "{{ target_mounts }}"
+      tags: [verify]
+
+    - name: State plainly whether a reboot is still required
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.item }} is live with: {{ item.stdout | default('(not read: check mode)') | trim }}.
+          {{ 'Group write (gid=' ~ quantum_gid ~ ') is ACTIVE.'
+             if ('gid=' ~ quantum_gid) in (item.stdout | default(''))
+             else 'Group write is NOT active: ntfs3 kept the old options across
+                   the remount. fstab is correct, so a reboot — or a
+                   umount/mount once nothing holds the mount — will apply it.
+                   Do not force a umount.' }}
+      loop: "{{ options_after.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      tags: [verify]
+
+# ROLLBACK
+#   cp /var/backups/pre-storage-groups-<date>/fstab /etc/fstab
+#   findmnt --verify && systemctl daemon-reload && reboot
+#   The group and the membership are additive and harmless to leave in place.
+#   To remove them: gpasswd -d ollama quantum && groupdel quantum

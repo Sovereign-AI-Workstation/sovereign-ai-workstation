@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: Valdemar Lemche
+  license: "proprietary"
+  role_name: hermes_agent
+  description: >-
+    Hermes Agent from pinned GitHub source in a root-owned venv, run per session
+    as user hermes in a transient systemd sandbox, fenced by nftables to the
+    sovereign gateway on loopback and GitHub's published ranges.
+  min_ansible_version: "2.16"
+dependencies: []

@@ -1,0 +1,45 @@
+{% set desc = 'Sovereign AI gateway (single egress point)' %}{% set after = ['sovereign-llm-hasher.service', 'sovereign-structurizr-mcp.service', 'podman.socket'] %}
+{% include 'quadlets/_unit.j2' %}
+Requires=podman.socket
+
+[Container]
+ContainerName=sovereign-gateway
+Image={{ (boundary_builds | selectattr('name', 'equalto', 'gateway') | first).image }}
+# Host network: 127.0.0.1:11434 is the bare-metal Ollama, :8081 the hasher.
+Network=host
+# keep-id: the container user is the host user, so it can read the 0600 key
+# and open the rootless Podman socket (both owned by that user).
+UserNS=keep-id
+User={{ admin_uid }}:{{ admin_gid | default(admin_uid) }}
+Environment=LISTEN_ADDR=127.0.0.1:{{ ports.gateway }}
+Environment=HASHER_ENDPOINT=http://127.0.0.1:{{ ports.llm_hasher }}/v1
+# Invariant 1: never disabled.
+Environment=TOKENIZATION_MODE=enforce
+Environment=CLOUD_MODEL_PREFIXES=claude-
+Environment=LOCAL_BASE_URL=http://127.0.0.1:{{ ports.ollama }}/v1
+# GET /v1/models lists the local Ollama models (never cloud names), so apps
+# discover them instead of being told. Embedding and base models are hidden.
+Environment=LIST_LOCAL_MODELS={{ gateway_list_local_models | default(false) | string | lower }}
+Environment=LOCAL_MODELS_HIDE={{ gateway_local_models_hide | default(['embed', '-base']) | join(',') }}
+Environment=CLOUD_CREDENTIAL_REF=file:/run/credentials/anthropic.key
+Environment=MCP_CONFIG=/etc/sovereign-gateway/mcp.json
+Environment=MAX_TOOL_ITERATIONS=8
+Environment=LOG_LEVEL=info
+# A copy outside the vault: the vault is writable from Windows (§6).
+Volume={{ boundary_config_dir | expanduser }}/mcp.json:/etc/sovereign-gateway/mcp.json:ro
+Volume={{ boundary_credentials_dir | expanduser }}:/run/credentials:ro
+# The rootless Podman socket, for the Filesystem MCP sibling container. This
+# makes the gateway equivalent to the host user (Risk Register §7).
+Volume=%t/podman/podman.sock:/run/podman/podman.sock
+ReadOnly=true
+ReadOnlyTmpfs=false
+Tmpfs=/tmp:rw,noexec,nosuid,size=32m
+DropCapability=ALL
+NoNewPrivileges=true
+HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:{{ ports.gateway }}/healthz
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=10s
+PodmanArgs=--memory=512m
+{% include 'quadlets/_tail.j2' %}

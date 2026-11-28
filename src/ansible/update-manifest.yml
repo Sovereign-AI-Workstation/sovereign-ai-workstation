@@ -1,0 +1,108 @@
+---
+# Where `make update` / bin/update looks for newer versions, and how to apply
+# them. One entry per digest-pinned container. `var` is the host_vars prefix:
+# <var>_image and <var>_image_digest are rewritten together.
+#
+# rule: semver   newest stable tag with the same prefix and suffix as the pinned
+#                tag ("v0.11.4-slim" matches v1.2.3-slim, never v1.2.3-rc1-slim)
+#       digest   the tag is not versioned (":latest"); only the digest is bumped
+# max_major      do not cross this major version (the reason goes in `hold`)
+# update: false  reported by `make update-check`, never changed by `make update`
+#
+# Boundary and perimeter images are listed but not updated: they are guarded
+# changes (restart a boundary service, coupled gateway + llm-hasher rebuild) and
+# stay under `make perimeter` / `make boundary`.
+#
+# Status: UNTESTED on quantum (registry lookups and pin rewriting tested from
+# another host; no apply run).
+groups:
+  apps:
+    playbook: playbooks/apps.yml
+    stamp: apps
+  monitoring:
+    playbook: playbooks/monitoring.yml
+    stamp: monitoring
+  # Not in bin/update's default groups: `bin/update --groups speech`. An image
+  # bump does not re-run the warm-up (no egress); the offline smoke test fails
+  # closed if the new image needs more assets (roles/speech/tasks/main.yml).
+  speech:
+    playbook: playbooks/speech.yml
+    stamp: speech
+
+components:
+  open_webui:
+    group: apps
+    var: open_webui
+    container: open-webui
+    units: [open-webui-pod.service]
+    backup: [open-webui]                 # under apps_data_root
+    notes: https://github.com/open-webui/open-webui/releases
+  anythingllm:
+    group: apps
+    var: anythingllm
+    container: anythingllm
+    units: [anythingllm-pod.service]
+    backup: [anythingllm]
+    notes: https://github.com/Mintplex-Labs/anything-llm/releases
+  open_notebook:
+    group: apps
+    var: open_notebook
+    container: open-notebook
+    units: [open-notebook-pod.service]
+    backup: [open-notebook]
+    notes: https://github.com/lfnovo/open-notebook/releases
+  surrealdb:
+    group: apps
+    var: surrealdb
+    container: open-notebook-surrealdb
+    units: [open-notebook-pod.service]
+    backup: [open-notebook]
+    max_major: 2
+    hold: Open Notebook pins SurrealDB v2; v3 is a different on-disk format
+    notes: https://github.com/surrealdb/surrealdb/releases
+
+  speech:
+    group: speech
+    var: speech
+    container: speech
+    units: [speech.service]
+    notes: https://github.com/speaches-ai/speaches/releases
+
+  prometheus:
+    group: monitoring
+    var: prometheus
+    container: prometheus
+    notes: https://github.com/prometheus/prometheus/releases
+  loki:
+    group: monitoring
+    var: loki
+    container: loki
+    notes: https://github.com/grafana/loki/releases
+  grafana:
+    group: monitoring
+    var: grafana
+    container: grafana
+    notes: https://github.com/grafana/grafana/releases
+  blackbox:
+    group: monitoring
+    var: blackbox
+    container: blackbox
+    notes: https://github.com/prometheus/blackbox_exporter/releases
+  podman_exporter:
+    group: monitoring
+    var: podman_exporter
+    container: podman-exporter
+    rule: digest
+    notes: https://github.com/containers/prometheus-podman-exporter/releases
+
+  # Reported only.
+  caddy:
+    group: perimeter
+    var: caddy
+    update: false
+    notes: https://github.com/caddyserver/caddy/releases
+  step_ca:
+    group: perimeter
+    var: step_ca
+    update: false
+    notes: https://github.com/smallstep/certificates/releases

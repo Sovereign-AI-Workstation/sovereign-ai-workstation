@@ -1,0 +1,21 @@
+---
+- name: Pre-flight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [preflight]
+
+- name: Back up what this role edits
+  ansible.builtin.import_tasks: backup.yml
+  when: not ansible_check_mode
+  tags: [backup]
+
+- name: Identity
+  ansible.builtin.import_tasks: identity.yml
+  tags: [identity]
+
+- name: Mount options
+  ansible.builtin.import_tasks: fstab.yml
+  tags: [fstab]
+
+- name: Verify
+  ansible.builtin.import_tasks: verify.yml
+  tags: [verify]

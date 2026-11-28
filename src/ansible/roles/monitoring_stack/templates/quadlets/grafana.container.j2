@@ -1,0 +1,32 @@
+{% set c = monitoring_stack_containers | selectattr('name', 'equalto', 'grafana') | first %}
+{% include 'quadlets/_head.j2' %}
+Volume={{ monitoring_stack_data }}/grafana:/var/lib/grafana
+Volume={{ monitoring_stack_config | expanduser }}/grafana/provisioning:/etc/grafana/provisioning:ro
+Volume={{ monitoring_stack_config | expanduser }}/grafana/dashboards:/var/lib/grafana-dashboards:ro
+Volume={{ monitoring_stack_credentials | expanduser }}/grafana.admin-password:/run/secrets/admin-password:ro
+Volume={{ monitoring_stack_credentials | expanduser }}/grafana.secret-key:/run/secrets/secret-key:ro
+Environment=GF_SERVER_HTTP_ADDR=127.0.0.1
+Environment=GF_SERVER_HTTP_PORT={{ ports.grafana }}
+Environment=GF_SERVER_ROOT_URL={{ monitoring_stack_grafana_url }}
+# Secrets from files (Grafana's __FILE convention), never in the unit.
+Environment=GF_SECURITY_ADMIN_USER=admin
+Environment=GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/admin-password
+Environment=GF_SECURITY_SECRET_KEY__FILE=/run/secrets/secret-key
+Environment=GF_SECURITY_COOKIE_SECURE=true
+Environment=GF_USERS_ALLOW_SIGN_UP=false
+Environment=GF_AUTH_ANONYMOUS_ENABLED=false
+# No outbound calls of its own.
+Environment=GF_ANALYTICS_REPORTING_ENABLED=false
+Environment=GF_ANALYTICS_CHECK_FOR_UPDATES=false
+Environment=GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
+Environment=GF_ANALYTICS_FEEDBACK_LINKS_ENABLED=false
+Environment=GF_NEWS_NEWS_FEED_ENABLED=false
+Environment=GF_PLUGINS_PREINSTALL_DISABLED=true
+Environment=GF_SNAPSHOTS_EXTERNAL_ENABLED=false
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

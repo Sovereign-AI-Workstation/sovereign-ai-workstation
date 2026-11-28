@@ -1,0 +1,396 @@
+# =============================================================================
+# SOVEREIGN AI WORKSTATION — CONTAINER SANDBOX STACK
+# =============================================================================
+# Target:  Kubuntu 26.04, rootless Podman, graphroot redirected to the Crucial
+#          SATA SSD sandbox so the NVMe write budget is spared.
+# Run:     On quantum this file is NOT run. roles/boundary deploys the same
+#          services as rootless Quadlets under sovereign-boundary.target
+#          (2026-10-05):  systemctl --user {start|stop|status} sovereign-boundary.target
+#          This file stays the reference definition and the Docker path:
+#          change it and roles/boundary/templates/quadlets/ together.
+#
+# What is NOT here, and why:
+#   Ollama, LM Studio, ComfyUI   bare metal, for direct ROCm access with no
+#                                virtualization tax on the PCIe path
+#   Lemonade                     rootless Quadlet (roles/lemonade), image
+#                                generation, Internal=true network, 127.0.0.1:13305
+#   Caddy, step-ca               bare metal, because they are the perimeter and
+#                                must come up before anything they front
+#   sovereign-mcp-filesystem     not a long-running service: the gateway spawns
+#                                it per session over STDIO (see examples/mcp.json)
+#
+# --- Network model -----------------------------------------------------------
+# Two tiers, deliberately:
+#
+#   host networking    llm-hasher and the gateway. Both bind 127.0.0.1 and both
+#                      refuse to start on any other interface. Host networking
+#                      is what makes "loopback" mean the host's loopback, so the
+#                      Caddyfile, the MCP manifest and the bare-metal Ollama
+#                      daemon all agree on one address space.
+#
+#   bridge + 127.0.0.1 everything else. Ports are published to loopback only —
+#                      note the `127.0.0.1:` prefix on every mapping. Dropping
+#                      it would put Presidio and Databunker on the LAN.
+#
+# --- Port map ----------------------------------------------------------------
+# The C4 model and the original Caddyfile both assigned 8080 twice, to the
+# gateway and to Structurizr. Structurizr moved to 8090; the Caddyfile in
+# ../caddy/Caddyfile matches this table.
+#
+#   443 / 80   Caddy                      (bare metal)
+#   8080       sovereign-ai-gateway       loopback, behind Caddy + mTLS
+#   8081       llm-hasher                 loopback, never proxied at all
+#   11434      Ollama                     (bare metal)
+#   5001/5002  Presidio analyzer/anonymizer
+#   3000       Databunker
+#   8090       Structurizr (local mode)   (was 8080 — collided with the gateway)
+#   8091       Structurizr MCP            internal network; gateway-hosted tools
+#   8000       Kroki
+#   8017       Niolesk
+#   13305      Lemonade (sd-cpp images)   (roles/lemonade, not in this file)
+# =============================================================================
+
+name: sovereign
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # TOKENIZATION MIDDLEWARE — the cryptographic interceptor
+  # ---------------------------------------------------------------------------
+  # The only process on the workstation that can turn a surrogate back into a
+  # secret. Everything else calls it over loopback.
+  llm-hasher:
+    build:
+      context: ../llm-hasher
+      dockerfile: Dockerfile
+      args:
+        VERSION: "1.0.0"
+    image: localhost/llm-hasher:1.0.0
+    container_name: sovereign-llm-hasher
+    restart: unless-stopped
+    # Loopback must mean the host's loopback: the bare-metal gateway, the MCP
+    # server container and Presidio all address this service as 127.0.0.1:8081.
+    network_mode: host
+    environment:
+      LISTEN_ADDR: "127.0.0.1:8081"
+      VAULT_PATH: "/var/lib/llm-hasher/vault.db"
+      # Mappings evaporate 24h after last use. Shorten it to narrow the window
+      # in which a stolen vault file is still reversible.
+      MAPPING_TTL: "24h"
+      PURGE_INTERVAL: "10m"
+      # Without Presidio the sweep is regex-only: it will not see names,
+      # organisations or locations. PRESIDIO_REQUIRED=true makes an empty
+      # PRESIDIO_URL a startup error instead of a silent downgrade.
+      PRESIDIO_URL: "http://127.0.0.1:5001"
+      PRESIDIO_REQUIRED: "true"
+      MIN_SCORE: "0.4"
+      TOKEN_STYLE: "preserving"
+      LOG_LEVEL: "info"
+      # VAULT_KEY and TOKEN_SECRET are deliberately absent: the service
+      # generates them into the volume at 0600 on first boot. To hold them
+      # outside the container filesystem, mount them from systemd credentials:
+      #   VAULT_KEY_FILE: "/run/credentials/llm-hasher-vault.key"
+    # Presidio is configured below, and a configured detector that is down
+    # makes /v1/tokenize refuse every request. Starting after it is healthy
+    # avoids a minute of 502s on every boot while the spaCy model loads.
+    # Start order only. podman-compose 1.5.0 hung for 7 h on a
+    # `condition: service_healthy` wait (2026-10-04, gateway behind a healthy
+    # llm-hasher), so readiness is checked by roles/containers instead. The
+    # hasher refuses work until Presidio answers (503, D8): fail closed.
+    depends_on: [presidio-analyzer]
+    volumes:
+      # On the SATA sandbox SSD, not the NVMe — this file is written on every
+      # newly-seen secret.
+      - vault-data:/var/lib/llm-hasher
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:8081/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # ---------------------------------------------------------------------------
+  # LOCAL AI GATEWAY — the single egress point
+  # ---------------------------------------------------------------------------
+  gateway:
+    build:
+      context: ../sovereign-ai-gateway
+      dockerfile: Dockerfile
+      args:
+        VERSION: "1.0.0"
+    image: localhost/sovereign-ai-gateway:1.0.0
+    container_name: sovereign-gateway
+    restart: unless-stopped
+    # Start order only (see llm-hasher). Without the hasher the gateway
+    # refuses cloud requests: there is no raw-text path (fail closed).
+    depends_on: [llm-hasher, structurizr-mcp]
+    # Host networking so 127.0.0.1:11434 reaches the bare-metal Ollama daemon
+    # and 127.0.0.1:8081 reaches llm-hasher without a bridge hop.
+    network_mode: host
+    # keep-id maps the host user to the same UID inside the container. Without
+    # it the image's user (10002) lands on a subordinate UID on the host and
+    # can open neither the rootless Podman socket nor a 0600 credential file,
+    # both of which belong to the host user — so the MCP server never starts
+    # and the API key cannot be read. Podman-specific: docker compose has no
+    # keep-id. UID 1000 must be the user that owns the Podman socket below.
+    userns_mode: keep-id
+    user: "${SOVEREIGN_UID:-1000}:${SOVEREIGN_GID:-1000}"
+    environment:
+      LISTEN_ADDR: "127.0.0.1:8080"
+      HASHER_ENDPOINT: "http://127.0.0.1:8081/v1"
+      TOKENIZATION_MODE: "enforce"
+      CLOUD_MODEL_PREFIXES: "claude-"
+      LOCAL_BASE_URL: "http://127.0.0.1:11434/v1"
+      # GET /v1/models lists local Ollama models (never cloud names). Keep in
+      # step with roles/boundary/templates/quadlets/sovereign-gateway.container.j2.
+      LIST_LOCAL_MODELS: "true"
+      LOCAL_MODELS_HIDE: "embed,-base,bge-,qwen2.5:32b"
+      CLOUD_CREDENTIAL_REF: "file:/run/credentials/anthropic.key"
+      MCP_CONFIG: "/etc/sovereign-gateway/mcp.json"
+      MAX_TOOL_ITERATIONS: "8"
+      LOG_LEVEL: "info"
+    volumes:
+      - ../sovereign-ai-gateway/examples/mcp.json:/etc/sovereign-gateway/mcp.json:ro,Z
+      # The upstream API key. CREDENTIALS_DIR has no default on purpose: the
+      # old default, ./credentials, sat inside the vault, which is git-synced
+      # and on an NTFS mount where fmask makes every file world-readable
+      # whatever chmod says. Point it at a 0700 directory on an ext4 path.
+      - ${CREDENTIALS_DIR:?set CREDENTIALS_DIR to a 0700 directory outside the vault}:/run/credentials:ro,Z
+      # The rootless Podman socket, so the gateway can start the Filesystem MCP
+      # server as a sibling container (examples/mcp.json uses podman-remote
+      # --url unix:///run/podman/podman.sock). This makes the gateway
+      # equivalent to the host user: anything that controls it can start a
+      # container with any of that user's files mounted. Remove this and the
+      # podman-remote dependency if the MCP server runs as a plain binary.
+      - ${XDG_RUNTIME_DIR:-/run/user/1000}/podman/podman.sock:/run/podman/podman.sock:rw
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # ---------------------------------------------------------------------------
+  # PII DETECTION — Microsoft Presidio
+  # ---------------------------------------------------------------------------
+  # The semantic half of the analyzer chain. Regexes catch structured secrets;
+  # this catches the names, organisations and locations they cannot.
+  presidio-analyzer:
+    image: mcr.microsoft.com/presidio-analyzer:latest
+    container_name: sovereign-presidio-analyzer
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+    ports:
+      # Loopback only. Without the 127.0.0.1 prefix this is a PII scanner
+      # exposed to the LAN.
+      - "127.0.0.1:5001:3000"
+    networks: [sandbox]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          # The spaCy model is the memory cost here, not the service.
+          memory: 2G
+
+  presidio-anonymizer:
+    image: mcr.microsoft.com/presidio-anonymizer:latest
+    container_name: sovereign-presidio-anonymizer
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+    ports:
+      - "127.0.0.1:5002:3000"
+    networks: [sandbox]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # ---------------------------------------------------------------------------
+  # CREDENTIAL CUSTODY — Databunker
+  # ---------------------------------------------------------------------------
+  # Long-lived secret custody: the upstream API keys the gateway injects. This
+  # is a different job from llm-hasher's vault, which holds the short-lived
+  # surrogate map — see the decisions note for why they are not merged.
+  databunker:
+    image: docker.io/securitybunker/databunker:latest
+    container_name: sovereign-databunker
+    restart: unless-stopped
+    environment:
+      # Generated on first boot and printed to the log. Capture it there and
+      # move it into an env file outside this repository.
+      DATABUNKER_MASTERKEY: "${DATABUNKER_MASTERKEY:-}"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - databunker-data:/databunker/data
+    networks: [sandbox]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  # ---------------------------------------------------------------------------
+  # FIELD-LEVEL CRYPTOGRAPHY — Cossack Labs Acra
+  # ---------------------------------------------------------------------------
+  # Behind a profile because it cannot start without keys: run acra-keymaker
+  # into ./acra-keys first, then `--profile crypto up`. Starting it by default
+  # would leave a permanently unhealthy container in every `up`.
+  acra-server:
+    image: docker.io/cossacklabs/acra-server:latest
+    container_name: sovereign-acra
+    restart: unless-stopped
+    profiles: [crypto]
+    command: ["--config_file=/config/acra-server.yaml"]
+    volumes:
+      - ./acra/acra-server.yaml:/config/acra-server.yaml:ro,Z
+      - ./acra/acra-keys:/keys:ro,Z
+    ports:
+      - "127.0.0.1:9393:9393"
+    networks: [sandbox]
+    security_opt:
+      - no-new-privileges:true
+
+  # ---------------------------------------------------------------------------
+  # ARCHITECTURE AS CODE — Structurizr, Kroki, Niolesk
+  # ---------------------------------------------------------------------------
+  # Fully offline diagram rendering. This is what compiles the C4 model in
+  # Architecture/ without a single byte reaching a SaaS renderer.
+  structurizr:
+    # structurizr/lite is end of life (exits after a migration notice, 2026-10-05).
+    image: docker.io/structurizr/structurizr:2026.09.19@sha256:4cadb3a52ba0dcca28e31ee0d68325d13bc27a90e067b6b793089eab0fa7dfac
+    command: ["local"]
+    environment:
+      # Kept in step with roles/boundary (sovereign-structurizr.container.j2).
+      STRUCTURIZR_AUTOREFRESHINTERVAL: "2000"
+      # Behind Caddy: build redirects from X-Forwarded-* (https), not the inner http request.
+      SERVER_FORWARDHEADERSSTRATEGY: framework
+    # Writes into the vault as the host user (rootless Podman; docker compose has no keep-id).
+    userns_mode: keep-id
+    user: "${SOVEREIGN_UID:-1000}:${SOVEREIGN_GID:-1000}"
+    container_name: sovereign-structurizr
+    restart: unless-stopped
+    ports:
+      # 8090, not 8080: the gateway owns 8080 on this workstation.
+      - "127.0.0.1:8090:8080"
+    volumes:
+      - ${STRUCTURIZR_WORKSPACE:-./workspace}:/usr/local/structurizr:rw,Z
+    networks: [sandbox]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  # DSL tools for models, hosted by the gateway (Streamable HTTP, 2026-10-21).
+  # Internal network: the DSL parser follows !include and icon URLs, so this
+  # container must reach neither the internet nor the host.
+  structurizr-mcp:
+    image: docker.io/structurizr/mcp:2026.04.20@sha256:fc4ef98b7da925d62b08c71a90eb995a527fae30e2c04b39e3041f253c135539
+    command: ["-dsl", "-mermaid", "-plantuml"]
+    container_name: sovereign-structurizr-mcp
+    restart: unless-stopped
+    environment:
+      STRUCTURIZR_THEMES: /usr/local/structurizr-themes
+    ports:
+      - "127.0.0.1:8091:8080"
+    networks: [tools]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  kroki:
+    image: docker.io/yuzutech/kroki:latest
+    container_name: sovereign-kroki
+    restart: unless-stopped
+    depends_on: [kroki-mermaid]
+    environment:
+      KROKI_MERMAID_HOST: kroki-mermaid
+      # Safe mode blocks remote !include directives. Leave it on: the C4 model
+      # is meant to build offline, and a remote include would both break that
+      # and fetch from the internet at render time.
+      KROKI_SAFE_MODE: "secure"
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks: [sandbox]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  kroki-mermaid:
+    image: docker.io/yuzutech/kroki-mermaid:latest
+    container_name: sovereign-kroki-mermaid
+    restart: unless-stopped
+    expose: ["8002"]
+    networks: [sandbox]
+    security_opt:
+      - no-new-privileges:true
+
+  niolesk:
+    image: ghcr.io/webgiss/niolesk:latest
+    container_name: sovereign-niolesk
+    restart: unless-stopped
+    depends_on: [kroki]
+    environment:
+      KROKI_ENGINE_URL: "https://kroki.sovereign.local"
+    ports:
+      - "127.0.0.1:8017:80"
+    networks: [sandbox]
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  sandbox:
+    driver: bridge
+  tools:
+    driver: bridge
+    internal: true
+
+volumes:
+  # Both of these hold recoverable secrets. Point the Podman graphroot at the
+  # Crucial SATA SSD sandbox (/var/lib/containers/sandbox) so they land there
+  # rather than on the OS NVMe.
+  vault-data:
+  databunker-data:

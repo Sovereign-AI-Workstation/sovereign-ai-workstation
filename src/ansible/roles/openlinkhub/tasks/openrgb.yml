@@ -1,0 +1,81 @@
+---
+# OpenRGB is stopped and disabled, never uninstalled. Rollback is tasks/report.yml
+# §Rollback, or `mv ~/.config/autostart.disabled/*.desktop ~/.config/autostart/`.
+
+- name: Stop and disable the OpenRGB system service
+  ansible.builtin.systemd_service:
+    name: openrgb.service
+    state: stopped
+    enabled: false
+  register: olh_rgb_sys
+  failed_when:
+    - olh_rgb_sys is failed
+    - "'could not find the requested service' not in (olh_rgb_sys.msg | default('') | lower)"
+
+- name: Stop and disable the OpenRGB user service
+  become: true
+  become_user: "{{ admin_user }}"
+  ansible.builtin.systemd_service:
+    scope: user
+    name: openrgb.service
+    state: stopped
+    enabled: false
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ admin_uid }}"
+  register: olh_rgb_user
+  failed_when:
+    - olh_rgb_user is failed
+    - "'could not find the requested service' not in (olh_rgb_user.msg | default('') | lower)"
+
+- name: Find OpenRGB autostart entries
+  ansible.builtin.find:
+    paths: "{{ openlinkhub_openrgb_autostart_dir }}"
+    patterns: "*penRGB*.desktop,*penrgb*.desktop"
+    use_regex: false
+  register: olh_rgb_autostart
+
+- name: Create the parking directory
+  ansible.builtin.file:
+    path: "{{ openlinkhub_openrgb_parked_dir }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0755"
+  when: olh_rgb_autostart.files | length > 0
+
+- name: Park the OpenRGB autostart entries
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ openlinkhub_openrgb_parked_dir }}/{{ item.path | basename }}"
+    remote_src: true
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0644"
+  loop: "{{ olh_rgb_autostart.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+- name: Remove the live OpenRGB autostart entries
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ olh_rgb_autostart.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+
+# OpenRGB's GUI rewrites the autostart file whenever "Start at login" is set.
+- name: Note the OpenRGB GUI setting
+  ansible.builtin.debug:
+    msg: >-
+      Parked {{ olh_rgb_autostart.files | length }} autostart entries. If you open
+      OpenRGB again, turn off "Start at login" in its settings or it will write the
+      file straight back and take the HID nodes at your next login.
+  when: olh_rgb_autostart.files | length > 0
+
+- name: Remove the handbook's artifacts
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ openlinkhub_handbook_artifacts }}"
+  when: openlinkhub_remove_handbook_artifacts | bool
+  notify: udev-reload

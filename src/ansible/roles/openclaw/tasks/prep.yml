@@ -1,0 +1,93 @@
+---
+# A7, A11: the service account can read the vault, and the drift job has its
+# input. Same scripts as openclaw-prep.service, so a dry run reports exactly
+# what tonight's run would change.
+# Status: UNTESTED on quantum.
+- name: Install setfacl and PyYAML for the prep scripts
+  ansible.builtin.apt:
+    name: [acl, python3-yaml]
+    state: present
+
+- name: Install the prep unit and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [openclaw-vault-acl.service, openclaw-prep.service, openclaw-prep.timer, openclaw-outbox.path, openclaw-outbox.service]
+  register: openclaw_prep_units
+
+- name: Check the prep and outbox units
+  ansible.builtin.command:
+    argv: [systemd-analyze, verify, /etc/systemd/system/openclaw-vault-acl.service, /etc/systemd/system/openclaw-prep.service,
+           /etc/systemd/system/openclaw-outbox.path, /etc/systemd/system/openclaw-outbox.service]
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Reload systemd for the prep unit
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: openclaw_prep_units is changed and not ansible_check_mode
+
+# Read-only in check mode; runs from the role's files so a first dry run can
+# report before the script is installed.
+- name: Vault readability for {{ openclaw_user }}
+  ansible.builtin.command:
+    argv: >-
+      {{ ['/usr/bin/python3', '-I', role_path ~ '/files/openclaw-vault-acl',
+          '--user', openclaw_user, '--root', vault_path]
+         + (openclaw_vault_acl_exclude | map('regex_replace', '^', '--exclude=') | list)
+         + (['--check'] if ansible_check_mode else []) }}
+  register: openclaw_vault_acl
+  check_mode: false
+  changed_when: (openclaw_vault_acl.stdout | from_json).changed
+  failed_when: openclaw_vault_acl.rc != 0 or (openclaw_vault_acl.stdout | from_json).error is defined
+
+- name: Report vault readability
+  ansible.builtin.debug:
+    msg: >-
+      {{ _r.checked }} paths under vault_path;
+      {{ _r.unreadable }} unreadable by {{ openclaw_user }}{{ ' (would grant read by ACL)' if ansible_check_mode and _r.unreadable | int > 0 else '' }}{{
+      (', granted ' ~ _r.granted ~ ', remaining ' ~ _r.remaining) if _r.granted is defined else '' }}.
+      Sample: {{ _r.sample | join(', ') or 'none' }}
+  vars:
+    _r: "{{ openclaw_vault_acl.stdout | from_json }}"
+  changed_when: ansible_check_mode and _r.unreadable | int > 0
+
+- name: Enable the prep timer and the outbox watcher
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: [openclaw-prep.timer, openclaw-outbox.path]
+  when: not ansible_check_mode
+
+# Reports written before the watcher existed are still 0600.
+- name: Make existing reports group-readable
+  ansible.builtin.systemd_service:
+    name: openclaw-outbox.service
+    state: started
+  changed_when: false
+  when: not ansible_check_mode
+
+# Builds the drift pack now, so a job can be run by hand straight after
+# converging. A refresh, not a configuration change: not reported as changed.
+- name: Build the drift pack
+  ansible.builtin.systemd_service:
+    name: openclaw-prep.service
+    state: started
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Read the drift pack header
+  ansible.builtin.command:
+    argv: [grep, -m1, '^Counts:', "{{ openclaw_drift_pack }}"]
+  register: openclaw_pack_counts
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Report the drift pack
+  ansible.builtin.debug:
+    msg: "{{ openclaw_drift_pack }}: {{ openclaw_pack_counts.stdout }}"
+  when: not ansible_check_mode

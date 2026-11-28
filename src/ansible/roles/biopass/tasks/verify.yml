@@ -1,0 +1,173 @@
+---
+# Structural checks only. A face match cannot be tested unattended; the runbook
+# §5 has the interactive test (lock the screen, look at the camera).
+- name: Verify
+  when: not ansible_check_mode
+  block:
+    # Any exec resolves every NEEDED library first, so --help is enough to
+    # prove the bundled onnxruntime and libcamera load. (--version alone exits
+    # 106 in 1.4.1: CLI11 demands a subcommand before it reads the flag.)
+    - name: Run the helper (loads every bundled library)
+      ansible.builtin.command: /usr/bin/biopass-helper --help
+      changed_when: false
+      become: false
+
+    - name: Read the installed package version
+      ansible.builtin.command: dpkg-query -W -f=${Version} biopass
+      register: biopass_installed_version
+      changed_when: false
+      become: false
+
+    - name: Assert the installed package is the pinned version
+      ansible.builtin.assert:
+        that: biopass_installed_version.stdout == biopass_version
+        fail_msg: >-
+          dpkg reports biopass {{ biopass_installed_version.stdout }}, expected
+          {{ biopass_version }}.
+
+    - name: Resolve the helper's libraries
+      ansible.builtin.command: ldd /usr/bin/biopass-helper
+      register: biopass_ldd
+      changed_when: false
+      become: false
+
+    - name: Assert the helper resolves everything, and only from the bundle
+      ansible.builtin.assert:
+        that:
+          - "'not found' not in biopass_ldd.stdout"
+          - "'/home/runner' not in biopass_ldd.stdout"
+          - biopass_ldd.stdout is search('libonnxruntime\\.so\\.1 => ' ~ (biopass_bundled_libdir | regex_escape) ~ '/')
+          - biopass_ldd.stdout is search('libcamera\\.so\\.0\\.7 => ' ~ (biopass_bundled_libdir | regex_escape) ~ '/')
+        fail_msg: "{{ biopass_ldd.stdout_lines }}"
+
+    - name: Read the linker cache after the change
+      ansible.builtin.command: /usr/sbin/ldconfig -p
+      register: biopass_ldcache_after
+      changed_when: false
+      become: false
+
+    # The point of the exercise: everything else on the host still gets the
+    # distro's libcamera, and nothing outside Biopass sees the bundle.
+    - name: Assert the bundle is invisible to the rest of the host
+      ansible.builtin.assert:
+        that:
+          - (biopass_bundled_libdir ~ '/') not in biopass_ldcache_after.stdout
+        fail_msg: >-
+          ld.so.cache still lists {{ biopass_bundled_libdir }}. Is
+          {{ biopass_ldconf }} back (dpkg-divert --list)?
+
+    - name: Read the RUNPATH of each patched binary
+      ansible.builtin.command: patchelf --print-rpath {{ item }}
+      loop: "{{ biopass_runpath_files }}"
+      register: biopass_runpath_after
+      changed_when: false
+      become: false
+
+    - name: Assert no binary searches the upstream CI tree
+      ansible.builtin.assert:
+        that: item.stdout == biopass_bundled_libdir
+        fail_msg: "{{ item.item }} has RUNPATH '{{ item.stdout }}'"
+        quiet: true
+      loop: "{{ biopass_runpath_after.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Check the PAM module is where the PAM lines point
+      ansible.builtin.stat:
+        path: "{{ biopass_pam_module }}"
+      register: biopass_module_stat
+
+    - name: Assert the PAM module exists and only root can replace it
+      ansible.builtin.assert:
+        that:
+          - biopass_module_stat.stat.exists
+          - biopass_module_stat.stat.pw_name == 'root'
+          - not biopass_module_stat.stat.woth
+          - not biopass_module_stat.stat.wgrp
+
+    - name: Read the PAM files after the change
+      ansible.builtin.slurp:
+        src: "/etc/pam.d/{{ item }}"
+      loop: "{{ (biopass_pam_services + ['common-auth', 'sudo', 'polkit-1', 'su']) | unique }}"
+      register: biopass_pam_after
+      failed_when: false
+
+    - name: Assert Biopass sits immediately ahead of the password check in scope
+      ansible.builtin.assert:
+        that: >-
+          (item.content | b64decode).splitlines()
+          | select('search', '^\s*(auth\s.*libbiopass_pam\.so|@include\s+common-auth|auth\s+(include|substack)\s+common-auth)')
+          | map('regex_search', 'libbiopass_pam|common-auth') | list
+          | first == 'libbiopass_pam'
+        fail_msg: "/etc/pam.d/{{ item.item }}: the Biopass line is missing or after common-auth."
+        quiet: true
+      loop: "{{ biopass_pam_after.results | selectattr('item', 'in', biopass_pam_services) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Assert the IR hook sits directly ahead of Biopass in scope
+      ansible.builtin.assert:
+        that: >-
+          (item.content | b64decode).splitlines()
+          | select('search', '^\s*auth\s.*(linux-enable-ir-emitter|libbiopass_pam\.so)')
+          | map('regex_search', 'linux-enable-ir-emitter|libbiopass_pam') | list
+          == ['linux-enable-ir-emitter', 'libbiopass_pam']
+        fail_msg: "/etc/pam.d/{{ item.item }}: the IR emitter hook is missing or not directly ahead of Biopass."
+        quiet: true
+      loop: "{{ biopass_pam_after.results | selectattr('item', 'in', biopass_pam_services) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: biopass_ir_emitter | bool
+
+    - name: Run the IR emitter tool
+      ansible.builtin.command: "{{ biopass_ir_emitter_bin }} --version"
+      register: biopass_ir_version
+      changed_when: false
+      become: false
+      when: biopass_ir_emitter | bool
+
+    - name: Assert the IR emitter tool is the pinned version
+      ansible.builtin.assert:
+        that: biopass_ir_version.stdout | trim == 'linux-enable-ir-emitter ' ~ biopass_ir_emitter_version_string
+        fail_msg: "{{ biopass_ir_emitter_bin }} reports '{{ biopass_ir_version.stdout }}'."
+      when: biopass_ir_emitter | bool
+
+    - name: Check whether the IR emitter has been configured
+      ansible.builtin.stat:
+        path: "{{ biopass_user_home }}/{{ biopass_ir_emitter_config_rel }}"
+      register: biopass_ir_config_stat
+      become: false
+      when: biopass_ir_emitter | bool
+
+    - name: Assert Biopass is absent everywhere out of scope
+      ansible.builtin.assert:
+        that:
+          - "'libbiopass_pam' not in (item.content | default('') | b64decode)"
+          - "'linux-enable-ir-emitter' not in (item.content | default('') | b64decode)"
+        fail_msg: "/etc/pam.d/{{ item.item }} references Biopass but is not in biopass_pam_services."
+        quiet: true
+      loop: "{{ biopass_pam_after.results | rejectattr('item', 'in', biopass_pam_services) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Check the pam-auth-update profile is diverted
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ biopass_pam_profile }}"
+        - "{{ biopass_pam_profile_diverted }}"
+        - "{{ biopass_ldconf }}"
+        - "{{ biopass_ldconf_diverted }}"
+      register: biopass_profile_stat
+
+    - name: Assert pam-auth-update cannot see the profile
+      ansible.builtin.assert:
+        that:
+          - not biopass_profile_stat.results[0].stat.exists
+          - biopass_profile_stat.results[1].stat.exists
+          - not biopass_profile_stat.results[2].stat.exists
+          - biopass_profile_stat.results[3].stat.exists
+        fail_msg: >-
+          A diverted file is back in place: {{ biopass_pam_profile }} (lets
+          pam-auth-update enable Biopass for sudo) or {{ biopass_ldconf }}
+          (publishes the bundled libcamera host-wide). Check dpkg-divert --list.

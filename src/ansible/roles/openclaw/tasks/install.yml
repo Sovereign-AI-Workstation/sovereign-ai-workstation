@@ -1,0 +1,149 @@
+---
+# A1: pinned Node from nodejs.org and OpenClaw from a committed lockfile, into
+# versioned root-owned directories, switched by symlink. Earlier versions stay
+# on disk: rollback is pointing the symlinks back (and the pins in host_vars).
+- name: Make the install and cache directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ openclaw_prefix }}"
+    - "{{ openclaw_dist_cache }}"
+    - "{{ openclaw_npm_cache }}"
+
+# A dry run before the first install has no directories to download into, so it
+# reports the plan instead of failing on a missing path.
+- name: Is this a dry run before the first install
+  ansible.builtin.stat:
+    path: "{{ openclaw_dist_cache }}"
+  register: openclaw_dist_cache_stat
+
+- name: Report the first-install plan (dry run)
+  ansible.builtin.debug:
+    msg: >-
+      First install: would download Node {{ openclaw_node_version }} (sha256-pinned),
+      run npm ci for OpenClaw {{ openclaw_version }} from the lockfile into
+      {{ openclaw_app_dir }}, and link {{ openclaw_prefix }}/node and /app.
+  when: ansible_check_mode and not openclaw_dist_cache_stat.stat.exists
+
+- name: Install Node and OpenClaw
+  when: not (ansible_check_mode and not openclaw_dist_cache_stat.stat.exists)
+  block:
+    - name: Download the pinned Node tarball (sha256) {{ openclaw_node_version }}
+      ansible.builtin.get_url:
+        url: "{{ openclaw_node_url }}"
+        dest: "{{ openclaw_dist_cache }}/node-v{{ openclaw_node_version }}-linux-x64.tar.xz"
+        checksum: "sha256:{{ openclaw_node_sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Unpack Node
+      ansible.builtin.unarchive:
+        src: "{{ openclaw_dist_cache }}/node-v{{ openclaw_node_version }}-linux-x64.tar.xz"
+        dest: "{{ openclaw_prefix }}"
+        remote_src: true
+        owner: root
+        group: root
+        creates: "{{ openclaw_node_dir }}/bin/node"
+
+    - name: Point the node symlink at this Node
+      ansible.builtin.file:
+        src: "{{ openclaw_node_dir }}"
+        dest: "{{ openclaw_prefix }}/node"
+        state: link
+        force: true
+      notify: Restart the OpenClaw gateway
+
+    - name: Make the OpenClaw app directory
+      ansible.builtin.file:
+        path: "{{ openclaw_app_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Place package.json and the lockfile
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ openclaw_app_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [package.json, package-lock.json]
+      register: openclaw_lock_copy
+
+    - name: Read the installed OpenClaw version
+      ansible.builtin.slurp:
+        src: "{{ openclaw_app_dir }}/node_modules/openclaw/package.json"
+      register: openclaw_installed_pkg
+      failed_when: false
+
+    - name: Decide whether npm ci must run
+      ansible.builtin.set_fact:
+        openclaw_needs_install: >-
+          {{ openclaw_lock_copy is changed
+             or openclaw_installed_pkg.content is not defined
+             or (openclaw_installed_pkg.content | b64decode | from_json).version != openclaw_version }}
+
+    # Runs as root, in system.slice (H17: systemd-oomd kills work started in a
+    # terminal scope), with the filesystem read-only except the app and cache
+    # directories. npm verifies every tarball against the lockfile's integrity
+    # hash; only OpenClaw's own postinstall runs (package.json allowScripts).
+    - name: Install OpenClaw with npm ci from the lockfile {{ openclaw_version }}
+      ansible.builtin.command:
+        argv:
+          - systemd-run
+          - --quiet
+          - --wait
+          - --pipe
+          - --collect
+          - --service-type=exec
+          - --unit=openclaw-npm-ci
+          - -p
+          - "WorkingDirectory={{ openclaw_app_dir }}"
+          - -p
+          - ProtectSystem=strict
+          - -p
+          - ProtectHome=yes
+          - -p
+          - PrivateTmp=yes
+          - -p
+          - "ReadWritePaths={{ openclaw_app_dir }} {{ openclaw_npm_cache }}"
+          - "--setenv=PATH={{ openclaw_node_dir }}/bin:/usr/bin:/bin"
+          - "--setenv=HOME={{ openclaw_npm_cache }}"
+          - "--setenv=npm_config_cache={{ openclaw_npm_cache }}"
+          - "--setenv=npm_config_update_notifier=false"
+          - --
+          - "{{ openclaw_node_dir }}/bin/npm"
+          - ci
+          - --omit=dev
+          - --no-audit
+          - --no-fund
+      when: openclaw_needs_install | bool
+      changed_when: true
+      notify: Restart the OpenClaw gateway
+
+    - name: Read the installed OpenClaw version again
+      ansible.builtin.slurp:
+        src: "{{ openclaw_app_dir }}/node_modules/openclaw/package.json"
+      register: openclaw_installed_pkg_after
+      when: not ansible_check_mode
+
+    - name: Assert the installed OpenClaw is {{ openclaw_version }}
+      ansible.builtin.assert:
+        that: (openclaw_installed_pkg_after.content | b64decode | from_json).version == openclaw_version
+        fail_msg: "npm ci left a different OpenClaw version in {{ openclaw_app_dir }}."
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Point the app symlink at this OpenClaw
+      ansible.builtin.file:
+        src: "{{ openclaw_app_dir }}"
+        dest: "{{ openclaw_prefix }}/app"
+        state: link
+        force: true
+      notify: Restart the OpenClaw gateway

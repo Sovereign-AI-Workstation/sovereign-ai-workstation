@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Refresh GitHub ranges in the Hermes egress fence
+Requisite=hermes-fence.service
+After=hermes-fence.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hermes-fence-refresh

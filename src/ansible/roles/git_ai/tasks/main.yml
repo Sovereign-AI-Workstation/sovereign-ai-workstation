@@ -1,0 +1,111 @@
+---
+# Same egress rules the script enforces at run time, checked here first so a
+# bad host_vars value fails the converge instead of the first commit.
+- name: Refuse a non-loopback endpoint or an Ollama cloud model
+  ansible.builtin.assert:
+    that:
+      - git_ai_endpoint is match('^https?://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/?$')
+      - "'cloud' not in git_ai_model"
+      - git_ai_cm_alias in ['keep', 'repoint', 'absent']
+    fail_msg: >-
+      git_ai_endpoint must be loopback and git_ai_model must not be an Ollama
+      cloud model (invariant 1); git_ai_cm_alias is keep|repoint|absent.
+    quiet: true
+
+# Verify before writing anything, so a model that is not pulled never lands in
+# ~/.gitconfig.
+- name: List the models Ollama has pulled
+  ansible.builtin.uri:
+    url: "{{ git_ai_endpoint | regex_replace('/$', '') }}/api/tags"
+    use_proxy: false
+    timeout: 5
+    return_content: true
+  register: git_ai_tags
+  check_mode: false
+  when: git_ai_verify_model | bool
+
+- name: Require the configured model
+  vars:
+    git_ai_pulled: "{{ (git_ai_tags.content | from_json).models | map(attribute='name') | list }}"
+  ansible.builtin.assert:
+    that: git_ai_model in git_ai_pulled
+    fail_msg: >-
+      {{ git_ai_model }} is not pulled. Pulled chat-capable candidates:
+      {{ git_ai_pulled | reject('search', 'embed|rerank|bge|nomic|base|cloud') | join(', ') }}
+    quiet: true
+  when: git_ai_verify_model | bool
+
+- name: Check the script's runtime dependencies
+  become: false
+  ansible.builtin.command:
+    argv: [bash, -c, "for b in git curl jq perl; do command -v $b >/dev/null || echo $b; done"]
+  register: git_ai_missing
+  changed_when: false
+  check_mode: false
+
+- name: Require git, curl, jq and perl
+  ansible.builtin.assert:
+    that: git_ai_missing.stdout == ''
+    fail_msg: "Missing: {{ git_ai_missing.stdout_lines | join(', ') }} (roles/common installs them)."
+    quiet: true
+
+- name: Create the user bin directory
+  become: false
+  ansible.builtin.file:
+    path: "{{ git_ai_bin_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: Install git-ai-commit from src/git-ai
+  become: false
+  ansible.builtin.copy:
+    src: "{{ git_ai_src }}"
+    dest: "{{ git_ai_bin_dir }}/git-ai-commit"
+    mode: "0755"
+
+- name: Set alias.ai and the ai.* configuration
+  become: false
+  community.general.git_config:
+    scope: global
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+  loop:
+    - {name: alias.ai, value: '!"{{ git_ai_bin_shell }}"'}
+    - {name: ai.model, value: "{{ git_ai_model }}"}
+    - {name: ai.numctx, value: "{{ git_ai_num_ctx }}"}
+    - {name: ai.maxchars, value: "{{ git_ai_max_chars }}"}
+    - {name: ai.endpoint, value: "{{ git_ai_endpoint }}"}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Read alias.cm
+  become: false
+  ansible.builtin.command:
+    argv: [git, config, --global, --get, alias.cm]
+  register: git_ai_cm
+  changed_when: false
+  failed_when: git_ai_cm.rc not in [0, 1]
+  check_mode: false
+
+- name: Point alias.cm at git ai
+  become: false
+  community.general.git_config:
+    scope: global
+    name: alias.cm
+    value: '!"{{ git_ai_bin_shell }}"'
+  when: git_ai_cm_alias == 'repoint'
+
+- name: Remove alias.cm
+  become: false
+  community.general.git_config:
+    scope: global
+    name: alias.cm
+    state: absent
+  when: git_ai_cm_alias == 'absent' and git_ai_cm.rc == 0
+
+- name: Warn that alias.cm still sends diffs to GitHub Copilot
+  ansible.builtin.debug:
+    msg: >-
+      alias.cm pipes staged diffs to GitHub Copilot, outside the gateway and
+      tokenization (invariant 1). Set git_ai_cm_alias to repoint or absent.
+  when: git_ai_cm_alias == 'keep' and 'copilot' in git_ai_cm.stdout

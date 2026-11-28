@@ -1,0 +1,89 @@
+---
+- name: Require a known state
+  ansible.builtin.assert:
+    that: onedrive_state in ['present', 'absent']
+    fail_msg: "onedrive_state must be present or absent, not {{ onedrive_state }}"
+    quiet: true
+
+- name: Require the play to run as admin_user
+  # The per-user tasks write into the connecting user's home with become: false.
+  ansible.builtin.assert:
+    that: ansible_facts.user_id == admin_user
+    fail_msg: "Run this playbook as {{ admin_user }}, not {{ ansible_facts.user_id }}."
+    quiet: true
+
+- name: Resolve sync directories
+  ansible.builtin.set_fact:
+    onedrive_home: "{{ ansible_facts.user_dir }}"
+    onedrive_profiles_resolved: >-
+      {%- set out = [] -%}
+      {%- for p in onedrive_profiles -%}
+      {%-   set _ = out.append(p | combine({'sync_dir_abs': p.sync_dir | regex_replace('^~', ansible_facts.user_dir)})) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Require unique profile names and sync directories
+  ansible.builtin.assert:
+    that:
+      - (onedrive_profiles_resolved | map(attribute='name') | unique | length) == (onedrive_profiles_resolved | length)
+      - (onedrive_profiles_resolved | map(attribute='sync_dir_abs') | unique | length) == (onedrive_profiles_resolved | length)
+      - onedrive_profiles_resolved | map(attribute='name') | select('match', '^[A-Za-z0-9@._-]+$') | list | length == onedrive_profiles_resolved | length
+    fail_msg: Profile names and sync_dirs must be unique; names may hold only letters, digits and @._-
+    quiet: true
+
+- name: Require each sync_dir to be an absolute, normalised path below the home directory
+  ansible.builtin.assert:
+    that:
+      - item.sync_dir_abs is abs
+      - item.sync_dir_abs == (item.sync_dir_abs | normpath)
+      - (item.sync_dir_abs ~ '/').startswith(onedrive_home ~ '/')
+      - item.sync_dir_abs != onedrive_home
+      - not (item.sync_dir_abs ~ '/').startswith(onedrive_home ~ '/.')
+    fail_msg: >-
+      {{ item.name }}: sync_dir {{ item.sync_dir_abs }} must be a directory under
+      {{ onedrive_home }}, not the home itself and not a dot-directory (it would
+      upload ~/.config, ~/.ssh or the OneDrive refresh tokens themselves).
+    quiet: true
+  loop: "{{ onedrive_profiles_resolved }}"
+  loop_control: {label: "{{ item.name }}"}
+
+- name: Refuse any sync_dir that overlaps the vault, /srv or a system path
+  # §4.1 (classification and egress policy) does not exist. Until it does,
+  # nothing in the vault, the corpora, the model store or an agent workspace
+  # may be synced to Microsoft. Checked both ways: inside, and containing.
+  ansible.builtin.assert:
+    that:
+      - not ((item.0.sync_dir_abs ~ '/').startswith(item.1 ~ '/'))
+      - not ((item.1 ~ '/').startswith(item.0.sync_dir_abs ~ '/'))
+    fail_msg: "{{ item.0.name }}: sync_dir {{ item.0.sync_dir_abs }} overlaps {{ item.1 }}. Refused (no §4.1 policy)."
+    quiet: true
+  loop: "{{ onedrive_profiles_resolved | product(onedrive_forbidden_roots) | list }}"
+  loop_control: {label: "{{ item.0.name }} vs {{ item.1 }}"}
+
+- name: Refuse nested sync directories
+  ansible.builtin.assert:
+    that: not ((item.0.sync_dir_abs ~ '/').startswith(item.1.sync_dir_abs ~ '/'))
+    fail_msg: "{{ item.0.name }} sits inside {{ item.1.name }}; the two clients would sync each other's files."
+    quiet: true
+  loop: "{{ onedrive_profiles_resolved | product(onedrive_profiles_resolved) | list }}"
+  loop_control: {label: "{{ item.0.name }} in {{ item.1.name }}"}
+  when: item.0.name != item.1.name
+
+- name: Inspect existing sync directories
+  become: false
+  ansible.builtin.stat:
+    path: "{{ item.sync_dir_abs }}"
+    follow: false
+  register: onedrive_sync_stat
+  loop: "{{ onedrive_profiles_resolved }}"
+  loop_control: {label: "{{ item.sync_dir_abs }}"}
+
+- name: Refuse a symlinked sync_dir
+  # The path checks above see the link, not its target; a link to /srv/projects
+  # would pass them and upload the vault.
+  ansible.builtin.assert:
+    that: not (item.stat.islnk | default(false))
+    fail_msg: "{{ item.item.sync_dir_abs }} is a symlink (to {{ item.stat.lnk_source | default('?') }}). Use a real directory."
+    quiet: true
+  loop: "{{ onedrive_sync_stat.results }}"
+  loop_control: {label: "{{ item.item.sync_dir_abs }}"}

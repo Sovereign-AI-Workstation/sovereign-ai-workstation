@@ -1,0 +1,13 @@
+---
+- name: Reload systemd units
+  listen: biopass-daemon-reload
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+# Not a boundary service. Restarting it drops any authentication dialog that
+# is open at that moment.
+- name: Restart polkit
+  listen: biopass-restart-polkit
+  ansible.builtin.systemd_service:
+    name: polkit.service
+    state: restarted

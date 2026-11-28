@@ -1,0 +1,6 @@
+# qwen25-coder-7b-q4km-32k
+# Inline completion and short code edits. 4.36 GiB weights + ~1.75 GiB KV at
+# 32k f16 -> ~6.1 GiB resident. Comfortable headroom; 128k is reachable at
+# q8_0 KV if a task needs it.
+FROM /srv/projects/models/lmstudio-community/Qwen2.5-Coder-7B-Instruct-GGUF/Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf
+PARAMETER num_ctx 32768

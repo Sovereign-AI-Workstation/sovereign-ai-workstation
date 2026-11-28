@@ -1,0 +1,92 @@
+---
+- name: Read installed AMD GPU packages
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      set -o pipefail;
+      dpkg-query -W -f '${db:Status-Abbrev}|${Package}|${Version}\n'
+      'amdgpu*' 'amdrocm*' 'mesa-amdgpu*' 'rocm-core' 'rocminfo' 'rocm-smi-lib'
+      'hip-runtime-amd' 'hsa-rocr' 'comgr' 'rocm-device-libs' 2>/dev/null
+      | awk -F'|' '$1 ~ /^ii/ {print $2 "|" $3}'
+  register: rocm_installed
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Index installed packages
+  ansible.builtin.set_fact:
+    rocm_pkgs: "{{ dict(rocm_installed.stdout_lines | map('split', '|')) }}"
+
+# Created before anything writes the state file: clean.yml records
+# "installing", install.yml "done". (2026-10-04: it was created after the
+# install block, so the first real run failed on writing "done".)
+- name: Make the state directory
+  ansible.builtin.file:
+    path: "{{ rocm_state_file | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Read what this role last installed
+  ansible.builtin.slurp:
+    src: "{{ rocm_state_file }}"
+  register: rocm_state_raw
+  failed_when: false
+
+- name: Work out whether the host matches the declaration
+  ansible.builtin.set_fact:
+    rocm_declared: >-
+      driver={{ rocm_driver_release }} radeon={{ rocm_radeon_release }}
+      usecase={{ rocm_usecases | join(',') }} gfx={{ rocm_gfxversion }}
+    rocm_recorded: "{{ (rocm_state_raw.content | default('') | b64decode | trim) if rocm_state_raw.content is defined else '' }}"
+    rocm_legacy: >-
+      {{ rocm_pkgs.keys() | select('match', '^(rocm-core|rocminfo|rocm-smi-lib|hip-runtime-amd|hsa-rocr|comgr|rocm-device-libs)$') | list }}
+
+# State file: "<declaration> state=installing|done". Cases:
+#   recorded = declared, done      -> converged; install only if a marker is missing
+#   recorded = declared, installing-> a previous run was interrupted: resume, no purge
+#   nothing recorded, all markers  -> installed by hand the declared way: adopt
+#   otherwise                      -> clean reinstall (guarded)
+- name: Decide
+  ansible.builtin.set_fact:
+    rocm_recorded_decl: "{{ rocm_recorded | regex_replace(' state=\\S+$', '') }}"
+    rocm_recorded_done: "{{ rocm_recorded is search(' state=done$') }}"
+    rocm_markers_missing: "{{ rocm_marker_packages | reject('in', rocm_pkgs) | list }}"
+
+- name: Decide what to do
+  ansible.builtin.set_fact:
+    rocm_needs_reinstall: >-
+      {{ (rocm_recorded_decl == '' and rocm_markers_missing | length > 0)
+         or (rocm_recorded_decl != '' and rocm_recorded_decl != (rocm_declared | trim)) }}
+    rocm_needs_install: >-
+      {{ not (rocm_recorded_done | bool) or rocm_markers_missing | length > 0
+         or rocm_recorded_decl != (rocm_declared | trim) }}
+
+- name: Report
+  ansible.builtin.debug:
+    msg:
+      - "declared: {{ rocm_declared | trim }}"
+      - "recorded: {{ rocm_recorded | default('(nothing: never installed by this role)', true) }}"
+      - >-
+        installed: amdgpu-install {{ rocm_pkgs['amdgpu-install'] | default('absent') }},
+        amdgpu-dkms {{ rocm_pkgs['amdgpu-dkms'] | default('absent') }},
+        amdrocm {{ rocm_pkgs['amdrocm'] | default('absent') }},
+        amdgpu-lib {{ rocm_pkgs['amdgpu-lib'] | default('absent') }}
+      - "AMD 7.2 noble leftovers: {{ rocm_legacy }}"
+      - >-
+        clean reinstall: {{ 'YES' if rocm_needs_reinstall | bool else 'no' }};
+        install/resume: {{ rocm_needs_install }}; markers missing: {{ rocm_markers_missing }}
+
+- name: Refuse a clean reinstall that was not asked for
+  ansible.builtin.assert:
+    that: not rocm_needs_reinstall | bool or rocm_clean_reinstall | bool
+    fail_msg: >-
+      The host does not match the declared install ({{ rocm_declared | trim }}). Bringing it
+      there purges every AMD GPU/ROCm package and reinstalls: guarded. Re-run with
+      -e rocm_clean_reinstall=true (make passes it; its prompt is the decision).
+    quiet: true
+
+- name: Require the pinned amdgpu-install checksum
+  ansible.builtin.assert:
+    that: rocm_driver_install_sha256 | length == 64
+    fail_msg: "rocm_driver_install_sha256 is not pinned in host_vars."
+    quiet: true

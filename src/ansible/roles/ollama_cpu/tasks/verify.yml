@@ -1,0 +1,129 @@
+---
+# Fail closed on any of: GPU visible, wrong confinement, a model that does not
+# answer. Read-only except for loading the two models (into RAM).
+- name: Record the start of verification
+  ansible.builtin.command:
+    argv: [date, +%s]
+  register: ollama_cpu_t0
+  changed_when: false
+
+- name: Verification
+  block:
+    - name: Wait for the API
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama_cpu }}/api/version"
+      register: ollama_cpu_version
+      until: ollama_cpu_version.status == 200
+      retries: 30
+      delay: 2
+
+    - name: Read the unit's invocation and main PID
+      # One property per call: with several -p, --value prints in systemd's
+      # order, not the order asked for.
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          for p in InvocationID MainPID PrivateDevices;
+          do systemctl show {{ ollama_cpu_unit }} -p $p --value; done
+      register: ollama_cpu_show
+      changed_when: false
+
+    - name: Read compute discovery for this invocation
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; journalctl -o cat _SYSTEMD_INVOCATION_ID={{ ollama_cpu_show.stdout_lines[0] }}
+          | grep 'msg="inference compute"'
+      register: ollama_cpu_compute
+      changed_when: false
+      failed_when: false
+      until: ollama_cpu_compute.stdout | length > 0
+      retries: 15
+      delay: 2
+
+    - name: Read the daemon's AppArmor label
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          cat /proc/{{ ollama_cpu_show.stdout_lines[1] }}/attr/apparmor/current 2>/dev/null
+          || cat /proc/{{ ollama_cpu_show.stdout_lines[1] }}/attr/current
+      register: ollama_cpu_label
+      changed_when: false
+
+    - name: Embed with {{ ollama_cpu_embedding_model }}
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama_cpu }}/api/embed"
+        method: POST
+        body_format: json
+        body: {model: "{{ ollama_cpu_embedding_model }}", input: "sovereign workstation", keep_alive: -1}
+        timeout: "{{ ollama_cpu_verify_timeout }}"
+      register: ollama_cpu_embed
+
+    - name: Complete with {{ ollama_cpu_completion_model }}
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama_cpu }}/api/generate"
+        method: POST
+        body_format: json
+        body:
+          model: "{{ ollama_cpu_completion_model }}"
+          prompt: "def add(a, b):\n    return"
+          stream: false
+          keep_alive: -1
+          options: {num_predict: 8, temperature: 0}
+        timeout: "{{ ollama_cpu_verify_timeout }}"
+      register: ollama_cpu_gen
+
+    - name: Find KFD (GPU) contexts held by the unit's processes
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          for p in /sys/class/kfd/kfd/proc/*; do [ -e "$p" ] || continue; pid=${p##*/};
+          grep -qs '/{{ ollama_cpu_unit }}.service' /proc/$pid/cgroup && echo "$pid"; done; true
+      register: ollama_cpu_kfd
+      changed_when: false
+
+    - name: Assert CPU-only, confined, and serving
+      ansible.builtin.assert:
+        that:
+          - ollama_cpu_show.stdout_lines[2] == 'yes'
+          - ollama_cpu_compute.stdout is search('library=cpu', ignorecase=true)
+          - ollama_cpu_compute.stdout is not search('library=(rocm|vulkan|cuda)', ignorecase=true)
+          - ollama_cpu_kfd.stdout | trim | length == 0
+          # NoNewPrivileges=yes makes the kernel STACK the unit's profile on the
+          # unconfined label instead of replacing it: the label reads
+          # 'ollama-cpu//&unconfined (enforce)'. A stack is the intersection, and
+          # unconfined restricts nothing, so the profile alone applies (2026-10-16).
+          - (ollama_cpu_label.stdout | trim) is match('^' ~ (ollama_cpu_apparmor_profile | regex_escape) ~ '(//&unconfined)? \\(' ~ ('complain' if ollama_cpu_apparmor_complain | bool else 'enforce') ~ '\\)$')
+          - (ollama_cpu_embed.json.embeddings | default([]) | length) == 1
+          - (ollama_cpu_embed.json.embeddings[0] | length) > 0
+          - ollama_cpu_gen.json.done | default(false)
+        fail_msg: >-
+          ollama-cpu: PrivateDevices={{ ollama_cpu_show.stdout_lines[2] }};
+          discovery='{{ ollama_cpu_compute.stdout | default('nothing') }}';
+          KFD pids='{{ ollama_cpu_kfd.stdout | trim }}';
+          label='{{ ollama_cpu_label.stdout | trim }}'.
+        success_msg: >-
+          ollama-cpu serves {{ ollama_cpu_embedding_model }} and {{ ollama_cpu_completion_model }}
+          on CPU ({{ ollama_cpu_embed.json.embeddings[0] | length }}-dim), no GPU context.
+        quiet: true
+
+  rescue:
+    - name: Collect AppArmor denials since verification began
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; sleep 2; journalctl -k -o cat --since @{{ ollama_cpu_t0.stdout }}
+          | grep 'apparmor="DENIED"' | grep 'profile="{{ ollama_cpu_apparmor_profile }}'
+          | sed -E 's#/proc/[0-9]+/#/proc/PID/#' | sort | uniq -c | sort -rn | head -40
+      register: ollama_cpu_denied
+      changed_when: false
+      failed_when: false
+
+    - name: Fail closed with the evidence
+      ansible.builtin.fail:
+        msg: |
+          ollama-cpu failed verification. The apps still point at it; to fall back,
+          set ollama_cpu_enabled: false in host_vars and run `make inference apps`.
+          Unit journal: journalctl -u {{ ollama_cpu_unit }} -b
+          AppArmor denials since verification began:
+          {{ ollama_cpu_denied.stdout | default('(none)') }}

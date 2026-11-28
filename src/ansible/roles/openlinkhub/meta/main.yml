@@ -1,0 +1,5 @@
+---
+# No hard dependency. rocm supplies amd-smi, but the role degrades to CPU-only
+# temperature sources rather than failing when it is absent, and preflight says
+# so. Declaring rocm here would drag an inference role into a thermals run.
+dependencies: []

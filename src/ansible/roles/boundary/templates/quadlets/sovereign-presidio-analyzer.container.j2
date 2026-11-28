@@ -1,0 +1,18 @@
+{% set desc = 'Presidio analyzer (PII detection)' %}{% set after = [] %}
+{% include 'quadlets/_unit.j2' %}
+[Container]
+ContainerName=sovereign-presidio-analyzer
+Image=mcr.microsoft.com/presidio-analyzer:latest
+Network=sovereign-sandbox.network
+# Loopback only: without the prefix this is a PII scanner on the LAN.
+PublishPort=127.0.0.1:{{ ports.presidio_analyzer }}:3000
+Environment=PORT=3000
+NoNewPrivileges=true
+HealthCmd=curl --fail http://localhost:3000/health
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=3
+HealthStartPeriod=60s
+# The spaCy model is the memory cost.
+PodmanArgs=--memory=2g
+{% include 'quadlets/_tail.j2' %}

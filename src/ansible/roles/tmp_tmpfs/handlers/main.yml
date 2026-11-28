@@ -1,0 +1,4 @@
+---
+- name: Reload systemd so tmp.mount matches fstab
+  ansible.builtin.systemd_service:
+    daemon_reload: true

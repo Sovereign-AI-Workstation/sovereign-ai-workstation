@@ -1,0 +1,37 @@
+---
+- name: Egress fence
+  when: not hermes_pending | bool
+  block:
+    - name: Create /etc/hermes
+      ansible.builtin.file: {path: /etc/hermes, state: directory, owner: root, group: root, mode: "0755"}
+
+    - name: Install the fence ruleset (validated by nft -c)
+      ansible.builtin.template:
+        src: hermes-fence.nft.j2
+        dest: /etc/hermes/fence.nft
+        mode: "0644"
+        validate: /usr/sbin/nft -c -f %s
+      notify: Reload hermes fence
+
+    - name: Install the GitHub range refresher
+      ansible.builtin.template: {src: hermes-fence-refresh.j2, dest: /usr/local/sbin/hermes-fence-refresh, mode: "0755"}
+
+    - name: Install the fence units
+      ansible.builtin.template: {src: "{{ item }}.j2", dest: "/etc/systemd/system/{{ item }}", mode: "0644"}
+      loop: [hermes-fence.service, hermes-fence-refresh.service, hermes-fence-refresh.timer]
+      notify: [Reload systemd for hermes, Reload hermes fence]
+
+    - name: Apply now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable the fence and its daily refresh
+      ansible.builtin.systemd_service: {name: "{{ item }}", enabled: true, state: started}
+      loop: [hermes-fence.service, hermes-fence-refresh.timer]
+
+    - name: Assert the fence is loaded and the GitHub set is populated
+      ansible.builtin.shell: |
+        set -o pipefail
+        nft list set inet hermes_fence github_v4 | grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/'
+      args: {executable: /bin/bash}
+      changed_when: false
+      when: not ansible_check_mode

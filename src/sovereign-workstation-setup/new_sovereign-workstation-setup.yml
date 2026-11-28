@@ -1,0 +1,284 @@
+---
+# SUPERSEDED — do not run. Kept for reference only.
+# The current playbook is sovereign-workstation-setup.yml in this directory
+# (corrected 2026-09-22). This older variant still carries the defects fixed
+# there: the GitHub token in a 0644 unit, ProtectSystem=full, OPENCLAW_PORT on
+# LM Studio's port, the unmatched AppArmor profile name, and more.
+#
+# sovereign-workstation-setup.yml
+# Ansible Playbook to provision and maintain your Sovereign AI Workstation.
+# Target OS: Kubuntu / Ubuntu 26.04 LTS (Bare-Metal)
+# Run with: ansible-playbook -K sovereign-workstation-setup.yml
+
+- name: Provision Sovereign AI Workstation Architecture
+  hosts: localhost
+  connection: local
+  become: true
+  vars:
+    admin_user: "{{ ansible_env.SUDO_USER | default(ansible_user_id) }}"
+    admin_group: "{{ admin_user }}"
+    fhs_mounts:
+      - { path: "/srv/projects", owner: "{{ admin_user }}", group: "{{ admin_group }}", mode: "0775" }
+      - { path: "/srv/corpora", owner: "{{ admin_user }}", group: "{{ admin_group }}", mode: "0775" }
+      - { path: "/srv/datalake", owner: "{{ admin_user }}", group: "{{ admin_group }}", mode: "0775" }
+      - { path: "/var/backups", owner: "root", group: "root", mode: "0700" }
+      - { path: "/var/lib/containers", owner: "root", group: "root", mode: "0775" }
+      - { path: "/var/lib/lancedb", owner: "{{ admin_user }}", group: "{{ admin_group }}", mode: "0775" }
+
+  tasks:
+    # ==========================================
+    # 1. System Directories & FHS Infrastructure
+    # ==========================================
+    - name: Establish FHS-Compliant Storage Mounting Points
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop: "{{ fhs_mounts }}"
+
+    - name: Ensure User-Space Home Directory Symlinks Exist
+      become: false
+      ansible.builtin.file:
+        src: "/srv/projects/{{ item.src }}"
+        dest: "~/{{ item.dest }}"
+        state: link
+        force: true
+      loop:
+        - { src: "workspace", dest: "workspace" }
+        - { src: "second-brain", dest: "second-brain" }
+
+    # ==========================================
+    # 2. System Dependencies & Build Libraries
+    # ==========================================
+    - name: Install Fundamental Utilities, Compilers, and USB Headers
+      ansible.builtin.apt:
+        name:
+          - curl
+          - git
+          - sqlite3
+          - gnupg
+          - wget
+          - python3
+          - python3-pip
+          - python3-venv
+          - apparmor
+          - apparmor-utils
+          - podman
+          - uidmap
+          - build-essential
+          - cmake
+          - libusb-1.0-0-dev
+          - libhidapi-dev
+          - golang
+          - howdy
+          - v4l-utils
+          - libpam-u2f
+          - pamu2fcfg
+          - yubikey-touch-detector
+        state: present
+        update_cache: true
+
+    # ==========================================
+    # 3. AMD ROCm 7.2.x Host Driver Configuration
+    # ==========================================
+    - name: Add AMD ROCm GPG Signing Key
+      ansible.builtin.apt_key:
+        url: https://repo.radeon.com/rocm/rocm.gpg.key
+        state: present
+        keyring: /etc/apt/keyrings/rocm.gpg
+
+    - name: Register AMD ROCm 7.2 Repository
+      ansible.builtin.apt_repository:
+        repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2/ ubuntu main"
+        state: present
+        filename: rocm
+
+    - name: Install AMD Kernel Drivers and SDK Libraries
+      ansible.builtin.apt:
+        name:
+          - amdgpu-dkms
+          - rocm-hip-sdk
+          - clinfo
+        state: present
+        update_cache: true
+
+    - name: Ensure Admin User is Registered in Device Groups
+      ansible.builtin.user:
+        name: "{{ admin_user }}"
+        groups:
+          - video
+          - render
+        append: true
+
+    # ==========================================
+    # 4. OpenLinkHub Thermal Control Daemon Setup
+    # ==========================================
+    - name: Deploy Corsair iCUE LINK USB udev Rules
+      ansible.builtin.copy:
+        dest: /etc/udev/rules.d/99-corsair-icuelink.rules
+        content: |
+          SUBSYSTEM=="usb", ATTR{idVendor}=="1b1c", MODE="0666"
+          SUBSYSTEM=="hidraw", ATTR{idVendor}=="1b1c", MODE="0666"
+        mode: '0644'
+
+    - name: Build and Install OpenLinkHub Binary
+      ansible.builtin.shell:
+        cmd: |
+          cd /tmp
+          rm -rf openlinkhub
+          git clone https://github.com/m-weigand/openlinkhub.git
+          cd openlinkhub
+          make build
+          cp bin/openlinkhub /usr/local/bin/
+          chmod +x /usr/local/bin/openlinkhub
+        creates: /usr/local/bin/openlinkhub
+
+    - name: Deploy OpenLinkHub Thermal JSON Config
+      ansible.builtin.copy:
+        dest: /etc/openlinkhub/openlinkhub.json
+        content: |
+          {
+            "device_vendor_id": "1b1c",
+            "update_interval_ms": 1000,
+            "pump": {
+              "mode": "balanced",
+              "min_rpm": 2200,
+              "max_rpm": 3000
+            },
+            "fan_profiles": [
+              {
+                "name": "AIO_Radiator_Push",
+                "devices": ["TITAN_360_RX_FAN_1", "TITAN_360_RX_FAN_2", "TITAN_360_RX_FAN_3"],
+                "temp_sensor": "coolant_temp",
+                "curve": [
+                  {"temp": 25, "pwm": 30},
+                  {"temp": 35, "pwm": 50},
+                  {"temp": 42, "pwm": 75},
+                  {"temp": 50, "pwm": 100}
+                ]
+              },
+              {
+                "name": "Chassis_Exhaust",
+                "devices": ["RX140_TOP_1", "RX140_TOP_2", "RX140_TOP_3", "RX140_REAR", "RX140_MAX_BOTTOM"],
+                "temp_sensor": "cpu_package",
+                "curve": [
+                  {"temp": 40, "pwm": 35},
+                  {"temp": 60, "pwm": 55},
+                  {"temp": 75, "pwm": 80},
+                  {"temp": 85, "pwm": 100}
+                ]
+              }
+            ]
+          }
+        mode: '0644'
+
+    - name: Deploy OpenLinkHub Systemd Service Unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/openlinkhub.service
+        content: |
+          [Unit]
+          Description=OpenLinkHub Corsair iCUE LINK Thermal Control Daemon
+          After=multi-user.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/openlinkhub --config /etc/openlinkhub/openlinkhub.json
+          Restart=always
+          RestartSec=5
+          ProtectSystem=full
+          ProtectHome=read-only
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+      notify: Reload Systemd Daemon
+
+    # ==========================================
+    # 5. Ollama & OpenClaw Systemd Services
+    # ==========================================
+    - name: Deploy Hardened systemd Service Unit for Ollama
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ollama.service
+        content: |
+          [Unit]
+          Description=Ollama Sovereign Local AI Inference Service
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          Environment="OLLAMA_HOST=127.0.0.1"
+          Environment="OLLAMA_PORT=11434"
+          Environment="OLLAMA_MODELS=/srv/projects/models"
+          Environment="OLLAMA_INTEL_GPU=0"
+          DeviceAllow=/dev/kfd rw
+          DeviceAllow=/dev/dri rw
+          ExecStart=/usr/local/bin/ollama serve
+          User=root
+          Group=render
+          Restart=always
+          RestartSec=3
+          OOMScoreAdjust=-1000
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+      notify: Reload Systemd Daemon
+
+    - name: Deploy Hardened systemd Service Unit for OpenClaw
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/openclaw.service
+        content: |
+          [Unit]
+          Description=OpenClaw Autonomous Action Gateway
+          After=ollama.service
+          Wants=ollama.service
+
+          [Service]
+          Type=simple
+          WorkingDirectory=/var/lib/containers/openclaw
+          Environment="OPENCLAW_HOST=127.0.0.1"
+          Environment="OPENCLAW_PORT=1234"
+          Environment="LLM_PROVIDER=lmstudio"
+          Environment="LLM_ENDPOINT=http://127.0.0.1:1234/v1"
+          ExecStart=/usr/bin/python3 /var/lib/containers/openclaw/main.py
+          User=sandbox
+          Group=sandbox
+          Restart=on-failure
+          RestartSec=5
+          PrivateTmp=true
+          ProtectSystem=full
+          NoNewPrivileges=true
+
+          [Install]
+          WantedBy=multi-user.target
+        mode: '0644'
+      notify: Reload Systemd Daemon
+
+    # ==========================================
+    # 6. Biometric & Multi-Factor PAM Rules
+    # ==========================================
+    - name: Ensure Non-Blocking Howdy and YubiKey PAM Rules in sudo
+      ansible.builtin.blockinfile:
+        path: /etc/pam.d/sudo
+        insertbefore: BOF
+        block: |
+          # 1. Howdy IR Facial Recognition
+          auth       sufficient   pam_howdy.so
+          # 2. YubiKey 5 NFC Hardware Touch
+          auth       sufficient   pam_u2f.so authfile=/home/{{ admin_user }}/.config/Yubico/u2f_keys cue
+
+    - name: Ensure Non-Blocking Howdy and YubiKey PAM Rules in SDDM
+      ansible.builtin.blockinfile:
+        path: /etc/pam.d/sddm
+        insertbefore: BOF
+        block: |
+          auth       sufficient   pam_howdy.so
+          auth       sufficient   pam_u2f.so authfile=/home/{{ admin_user }}/.config/Yubico/u2f_keys cue
+
+  handlers:
+    - name: Reload Systemd Daemon
+      ansible.builtin.systemd:
+        daemon_reload: true

@@ -1,0 +1,24 @@
+---
+# validate: a rule udev cannot parse is never installed.
+- name: Install the WebHID/WebUSB uaccess rule
+  ansible.builtin.template:
+    src: 70-webusb.rules.j2
+    dest: "{{ webusb_rules_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: udevadm verify %s
+  when: webusb_state == 'present'
+  notify: webusb-udev
+  tags: [udev]
+
+- name: Remove the WebHID/WebUSB uaccess rule
+  ansible.builtin.file:
+    path: "{{ webusb_rules_path }}"
+    state: absent
+  when: webusb_state == 'absent'
+  notify: webusb-udev
+  tags: [udev]
+
+- name: Apply udev changes before verifying
+  ansible.builtin.meta: flush_handlers

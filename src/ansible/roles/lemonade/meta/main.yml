@@ -1,0 +1,8 @@
+---
+galaxy_info:
+  author: valdemar
+  description: Lemonade Server (sd-cpp image generation) as a rootless Quadlet, loopback only, no egress
+  license: proprietary
+  min_ansible_version: "2.15"
+  platforms: [{name: Ubuntu, versions: [all]}]
+dependencies: []

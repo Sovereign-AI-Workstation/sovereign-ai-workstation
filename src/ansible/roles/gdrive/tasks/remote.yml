@@ -1,0 +1,20 @@
+---
+# Imported twice: by preflight (verify-only runs) and by user.yml, after
+# rclone.yml has installed the binary. On 2026-10-20 the first apply ran this
+# only in preflight, before the binary existed, so the timer stayed off.
+
+- name: Look for the remote (type only; the token is never read)
+  become: false
+  ansible.builtin.command:
+    argv: ["{{ rclone_bin }}", listremotes, --long]
+  register: gdrive_remotes
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Record whether the remote exists
+  ansible.builtin.set_fact:
+    gdrive_remote_ready: >-
+      {{ gdrive_remotes.rc == 0 and
+         (gdrive_remotes.stdout_lines | map('regex_replace', '\s+', ' ') | map('trim')
+          | select('equalto', gdrive_remote ~ ': ' ~ gdrive_expected_type) | list | length) == 1 }}

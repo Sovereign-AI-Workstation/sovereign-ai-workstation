@@ -1,0 +1,8 @@
+# {{ ansible_managed }}
+# {{ model.name }} — context baked because the gateway reaches Ollama over /v1,
+# which cannot set num_ctx per request.
+FROM {{ model.gguf }}
+PARAMETER num_ctx {{ model.num_ctx }}
+{% for k, v in (model.params | default({})).items() %}
+PARAMETER {{ k }} {{ v }}
+{% endfor %}

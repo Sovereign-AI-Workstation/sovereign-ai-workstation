@@ -1,0 +1,152 @@
+---
+- name: Assert the requested state is one this role knows
+  ansible.builtin.assert:
+    that: howdy_state in ['present', 'absent']
+    fail_msg: "howdy_state must be present or absent, not {{ howdy_state }}"
+
+- name: Assert the pins are set
+  ansible.builtin.assert:
+    that:
+      - howdy_version is match('^[0-9a-f]{40}$')
+      - howdy_dlib_version | length > 0
+      - howdy_dlib_sha256 | length == 64
+      - howdy_dlib_models_commit is match('^[0-9a-f]{40}$')
+      - howdy_dlib_models | length == 3
+      - howdy_dlib_models.values() | map('length') | unique | list == [64]
+      - howdy_device_path | length > 0
+    fail_msg: >-
+      Set howdy_version (full commit SHA), howdy_dlib_version, howdy_dlib_sha256,
+      howdy_dlib_models_commit, howdy_dlib_models and howdy_device_path in
+      inventory/host_vars/quantum.yml. Everything here is installed outside
+      apt's signature chain, so it is pinned or not installed at all.
+  when: howdy_state == 'present'
+
+- name: Assert the platform
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.os_family == 'Debian'
+      - ansible_facts.architecture == 'x86_64'
+
+- name: Assert the play runs as the admin user
+  ansible.builtin.assert:
+    that: ansible_facts.user_id == admin_user
+    fail_msg: "Run as {{ admin_user }}; the models directory is group-owned by that user."
+
+# --- Biopass must be gone first ------------------------------------------------
+- name: Look for Biopass in PAM
+  ansible.builtin.find:
+    paths: /etc/pam.d
+    contains: '.*libbiopass_pam.*'
+    file_type: file
+    excludes: ['*~']
+  register: howdy_biopass_pam
+
+- name: Look for the Biopass package
+  ansible.builtin.command: dpkg-query -W -f=${Status} biopass
+  register: howdy_biopass_pkg
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  become: false
+
+- name: Refuse while Biopass is still installed
+  ansible.builtin.assert:
+    that:
+      - howdy_biopass_pam.matched == 0
+      - "'install ok installed' not in howdy_biopass_pkg.stdout"
+    fail_msg: >-
+      Biopass is still present ({{ howdy_biopass_pam.files | map(attribute='path') | join(', ') or 'package installed' }}).
+      Two face modules in one PAM stack would both open the camera. Run the
+      Biopass rollback first:
+      ansible-playbook playbooks/biopass.yml -e confirm_apply=true -e biopass_state=absent -e biopass_purge_user_data=true
+  when: howdy_state == 'present'
+
+# --- The privilege gate -------------------------------------------------------
+- name: Work out which requested PAM services guard root
+  ansible.builtin.set_fact:
+    howdy_privileged_requested: "{{ howdy_pam_services | difference(howdy_pam_services_unprivileged) }}"
+
+- name: Refuse privileged PAM services unless chosen deliberately
+  ansible.builtin.assert:
+    that: >-
+      howdy_privileged_requested | length == 0
+      or howdy_allow_privileged_services | bool
+    fail_msg:
+      - "Refusing to put Howdy in front of {{ howdy_privileged_requested | join(', ') }}."
+      - "Howdy's policy is root-owned, so this is not the Biopass escalation path;"
+      - "it does make a face at the console sufficient for root. Set"
+      - "howdy_allow_privileged_services: true in host_vars to choose that."
+  when: howdy_state == 'present'
+
+- name: Refuse common-auth outright
+  ansible.builtin.assert:
+    that: "'common-auth' not in howdy_pam_services"
+    fail_msg: common-auth is included by every service. Name the services instead.
+
+- name: Check that each requested PAM service exists
+  ansible.builtin.stat:
+    path: "/etc/pam.d/{{ item }}"
+  loop: "{{ howdy_pam_services }}"
+  register: howdy_pam_stat
+  when: howdy_state == 'present'
+
+- name: Assert each requested PAM service exists or may be created
+  ansible.builtin.assert:
+    that: item.stat.exists or item.item in howdy_pam_create_from_other
+    fail_msg: >-
+      /etc/pam.d/{{ item.item }} does not exist and is not in
+      howdy_pam_create_from_other. Check the name (ls /etc/pam.d).
+    quiet: true
+  loop: "{{ howdy_pam_stat.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: howdy_state == 'present'
+
+- name: Record which requested services must be created
+  ansible.builtin.set_fact:
+    howdy_pam_missing: >-
+      {{ howdy_pam_stat.results | rejectattr('stat.exists') | map(attribute='item') | list }}
+  when: howdy_state == 'present'
+
+- name: Read /etc/pam.d/other
+  ansible.builtin.slurp:
+    src: /etc/pam.d/other
+  register: howdy_pam_other
+  when:
+    - howdy_state == 'present'
+    - howdy_pam_missing | length > 0
+
+- name: Assert other is the stock common-* fallback
+  ansible.builtin.assert:
+    that: >-
+      (howdy_pam_other.content | b64decode).splitlines()
+      | map('trim') | reject('match', '^(#|$)') | list
+      == howdy_pam_other_expected
+    fail_msg: >-
+      /etc/pam.d/other is not just the four common-* includes, so a created
+      /etc/pam.d/{{ howdy_pam_missing | join(', ') }} would not match today's
+      behaviour. Read it and decide by hand.
+  when:
+    - howdy_state == 'present'
+    - howdy_pam_missing | length > 0
+
+- name: Read common-auth
+  ansible.builtin.slurp:
+    src: /etc/pam.d/common-auth
+  register: howdy_common_auth
+
+- name: Refuse if Howdy is in common-auth (a PPA install or pam-auth-update)
+  ansible.builtin.assert:
+    that: "'pam_howdy' not in (howdy_common_auth.content | b64decode)"
+    fail_msg: >-
+      pam_howdy is in common-auth, i.e. in sudo, su and polkit. That comes from
+      a packaged install's pam-auth-update profile, not from this role. Remove
+      it (sudo pam-auth-update, untick Howdy) and the package, then re-run.
+
+- name: Check the IR emitter is installed when the hook is wanted
+  ansible.builtin.stat:
+    path: "{{ ir_emitter_bin }}"
+  register: howdy_ir_bin_stat
+  when:
+    - howdy_state == 'present'
+    - howdy_ir_hook | bool

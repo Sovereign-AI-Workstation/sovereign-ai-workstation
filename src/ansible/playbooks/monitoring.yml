@@ -1,0 +1,16 @@
+---
+# Monitoring: host collectors as system services (node_exporter, GPU metrics
+# from sysfs, Alloy shipping the journal and Tetragon events), and Prometheus,
+# Loki, Grafana, blackbox and podman exporters as rootless Quadlets on
+# loopback. Grafana at https://grafana.sovereign.local (TLS + its own login;
+# user admin, password in ~/.config/sovereign-stack/credentials/grafana.admin-password).
+# 30 days of metrics and logs on the sandbox SSD.
+#
+#   ansible-playbook --check --diff playbooks/monitoring.yml
+#   ansible-playbook playbooks/monitoring.yml
+# Status: UNTESTED on quantum.
+- name: Monitoring
+  hosts: quantum
+  roles:
+    - {role: monitoring_host, tags: [monitoring, monitoring_host]}
+    - {role: monitoring_stack, tags: [monitoring, monitoring_stack]}

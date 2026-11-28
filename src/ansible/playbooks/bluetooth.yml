@@ -1,0 +1,10 @@
+---
+# GUARDED: udev, btusb and the initramfs. Never part of site.yml.
+# It refuses to deauthorize the Intel controller while the keyboard is bonded
+# to it, so it cannot lock you out of your own input devices.
+#   sudo -v && ansible-playbook --check --diff playbooks/bluetooth.yml
+- name: Bluetooth HID path
+  hosts: quantum
+  gather_facts: true
+  roles:
+    - {role: bluetooth_hid, tags: [bluetooth, hid]}

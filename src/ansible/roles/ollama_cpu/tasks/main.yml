@@ -1,0 +1,89 @@
+---
+# roles/ollama_cpu — Phase 1, 2026-10-16. Status: UNTESTED on quantum.
+- name: Assert the CPU instance is loopback-only and does not collide
+  ansible.builtin.assert:
+    that:
+      - ports.ollama_cpu is defined
+      - ports.ollama_cpu | int != ports.ollama | int
+      - ollama_cpu_env.OLLAMA_HOST is match('^127\.0\.0\.1:' ~ ports.ollama_cpu ~ '$')
+      - ollama_cpu_embedding_model is not match('^(' ~ (ollama_forbidden_name_prefixes | default(['claude-']) | join('|')) ~ ')')
+      - ollama_cpu_completion_model is not match('^(' ~ (ollama_forbidden_name_prefixes | default(['claude-']) | join('|')) ~ ')')
+    fail_msg: >-
+      ollama-cpu must listen on 127.0.0.1:{{ ports.ollama_cpu | default('?') }}, a port other than
+      the GPU instance's {{ ports.ollama }}, and serve no claude-* name (Invariants 1 and 3).
+    quiet: true
+  tags: [always]
+
+- name: Remove the CPU instance
+  when: not ollama_cpu_enabled | bool
+  block:
+    - name: Stop and disable {{ ollama_cpu_unit }}
+      ansible.builtin.systemd_service:
+        name: "{{ ollama_cpu_unit }}"
+        state: stopped
+        enabled: false
+      failed_when: false
+    - name: Remove the unit and the profile file
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/etc/systemd/system/{{ ollama_cpu_unit }}.service"
+        - "/etc/apparmor.d/{{ ollama_cpu_apparmor_profile }}"
+    - name: Unload the profile
+      ansible.builtin.command:
+        argv: [apparmor_parser, -R, "{{ ollama_cpu_apparmor_profile }}"]
+      register: ollama_cpu_unload
+      changed_when: ollama_cpu_unload.rc == 0
+      failed_when: false
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+- name: Deploy and verify the CPU instance
+  when: ollama_cpu_enabled | bool
+  block:
+    - name: Check the Ollama binary is installed (roles/ollama installs it)
+      ansible.builtin.stat:
+        path: /usr/local/bin/ollama
+      register: ollama_cpu_bin
+
+    - name: Assert the binary exists
+      ansible.builtin.assert:
+        that: ollama_cpu_bin.stat.exists
+        fail_msg: /usr/local/bin/ollama is missing. Run `make inference` (roles/ollama) first.
+        quiet: true
+
+    - name: Deploy the AppArmor profile
+      ansible.builtin.template:
+        src: ollama-cpu.apparmor.j2
+        dest: "/etc/apparmor.d/{{ ollama_cpu_apparmor_profile }}"
+        owner: root
+        group: root
+        mode: "0644"
+        validate: apparmor_parser -Q -K %s
+      notify: [Reload the ollama-cpu AppArmor profile, Restart ollama-cpu]
+
+    - name: Deploy the unit
+      ansible.builtin.template:
+        src: ollama-cpu.service.j2
+        dest: "/etc/systemd/system/{{ ollama_cpu_unit }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart ollama-cpu
+
+    - name: Apply pending profile and unit changes
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start {{ ollama_cpu_unit }}
+      ansible.builtin.systemd_service:
+        name: "{{ ollama_cpu_unit }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: Verify
+      ansible.builtin.import_tasks: verify.yml
+      when: not ansible_check_mode

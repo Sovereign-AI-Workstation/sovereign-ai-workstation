@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -I
+"""openclaw-vault-acl: let the OpenClaw service account read the vault.
+
+ADR-0001 A7. The vault lives on ntfs3 mounted with `acl`, so every file keeps
+its own mode, and files written by tools that create through a temporary file
+(mkstemp: 0600) are unreadable to anyone but operator. This grants one named
+user, read and traverse only, with a POSIX ACL entry:
+
+    files:        u:openclaw:r     (rX: x only where some x bit is set)
+    directories:  u:openclaw:rx    plus default d:u:openclaw:rx
+
+It never changes a file's owner, group or own mode bits, and never grants
+write. Excluded subtrees (--exclude, relative to --root) are not granted;
+"not granted" is not "hidden": what is already world-readable stays readable.
+
+Readability is tested as the service account itself (a forked child drops to
+its uid/gid and calls access(2)), so the result accounts for modes and ACLs.
+Paths are resolved from the bind root (--bind-root, default: the parent of
+--root), not from /: the service account only ever reaches the vault through
+BindReadOnlyPaths= of that directory, so directories above it (e.g. a 0750
+home) are irrelevant and are neither tested nor changed. The bind root itself
+must be traversable; it is outside --root, so it is reported, never changed.
+(2026-10-20: the vault moved into ~ on 18 Oct and the old ancestor check
+failed on /home/operator 0750.)
+
+Usage (root):
+  openclaw-vault-acl --user openclaw --root DIR [--bind-root DIR] [--exclude REL ...] [--check]
+Prints one JSON object. Exit 0 when nothing is left unreadable (or, with
+--check, always 0 unless the check itself fails); exit 1 when a grant did not
+take (e.g. a filesystem without ACL support): fail closed, nothing is widened
+by other means.
+
+Status: tested 2026-10-15 in Claude's sandbox on ext4 with acl; not yet run
+on quantum (ntfs3).
+"""
+import argparse
+import json
+import os
+import pwd
+import subprocess
+import sys
+
+
+def walk(root, excludes):
+    """All paths under root as root sees them; symlinks are listed, not followed."""
+    out = [(root, True)]
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        keep = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            if os.path.relpath(full, root) in excludes:
+                continue
+            if os.path.islink(full):
+                out.append((full, False))
+                continue
+            keep.append(d)
+            out.append((full, True))
+        dirnames[:] = keep
+        for f in filenames:
+            full = os.path.join(dirpath, f)
+            if os.path.relpath(full, root) not in excludes:
+                out.append((full, False))
+    return out
+
+
+def unreadable_as(user, entries, base):
+    """access(2) as `user` in a forked child, resolving each path relative to
+    `base` (the bind root) so nothing above it is consulted; returns the paths
+    it cannot read."""
+    pw = pwd.getpwnam(user)
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # child
+        try:
+            os.close(r)
+            os.chdir(base)  # as root, before dropping privileges
+            os.setgroups(os.getgrouplist(user, pw.pw_gid))
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+            bad = []
+            for path, is_dir in entries:
+                if os.path.islink(path):
+                    continue  # the target is checked on its own if it is inside the root
+                mode = os.R_OK | (os.X_OK if is_dir else 0)
+                if not os.access(os.path.relpath(path, base), mode):
+                    bad.append(path)
+            with os.fdopen(w, "w") as f:
+                json.dump(bad, f)
+            os._exit(0)
+        except BaseException as e:  # noqa: BLE001 - report anything to the parent
+            sys.stderr.write(f"child: {e}\n")
+            os._exit(2)
+    os.close(w)
+    with os.fdopen(r) as f:
+        data = f.read()
+    _, status = os.waitpid(pid, 0)
+    if os.waitstatus_to_exitcode(status) != 0:
+        sys.exit("access check as %s failed" % user)
+    return json.loads(data)
+
+
+def bind_root_traversable(user, base):
+    """R and X on the bind root itself, as `user`, without consulting its parents."""
+    pw = pwd.getpwnam(user)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.chdir(base)
+            os.setgroups(os.getgrouplist(user, pw.pw_gid))
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+            os._exit(0 if os.access(".", os.R_OK | os.X_OK) else 1)
+        except BaseException:  # noqa: BLE001
+            os._exit(2)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status) == 0
+
+
+def grant(user, paths, is_dir):
+    spec = f"u:{user}:rX" + (f",d:u:{user}:rX" if is_dir else "")
+    errors = []
+    for i in range(0, len(paths), 200):
+        chunk = paths[i:i + 200]
+        p = subprocess.run(["setfacl", "-m", spec, "--", *chunk], capture_output=True, text=True)
+        if p.returncode != 0:
+            errors.append(p.stderr.strip()[:500])
+    return errors
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--user", required=True)
+    ap.add_argument("--root", required=True)
+    ap.add_argument("--exclude", action="append", default=[])
+    ap.add_argument("--bind-root", help="directory the service account sees, by bind mount (default: parent of --root)")
+    ap.add_argument("--check", action="store_true")
+    a = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("run as root")
+    root = os.path.abspath(a.root)
+    if not os.path.isdir(root):
+        sys.exit(f"{root}: not a directory")
+    excludes = {e.strip("/") for e in a.exclude}
+    base = os.path.abspath(a.bind_root) if a.bind_root else os.path.dirname(root)
+    if os.path.commonpath([base, root]) != base:
+        sys.exit(f"{root} is not under the bind root {base}")
+
+    if not bind_root_traversable(a.user, base):
+        print(json.dumps({"changed": False, "error": f"the bind root {base} is not readable and traversable "
+                          f"by {a.user}; not changing anything outside the root"}))
+        return 1
+
+    entries = walk(root, excludes)
+    is_dir = dict(entries)
+    bad = unreadable_as(a.user, entries, base)
+    rel = lambda p: os.path.relpath(p, root)
+    result = {"root": root, "user": a.user, "checked": len(entries), "unreadable": len(bad),
+              "sample": [rel(p) for p in bad[:15]], "changed": False}
+    if a.check or not bad:
+        print(json.dumps(result))
+        return 0
+
+    # Directories first, then re-test: a file under a 0700 directory may be
+    # readable once the directory is, and needs no entry of its own.
+    dirs = [p for p in bad if is_dir.get(p)]
+    errors = grant(a.user, dirs, True)
+    files = [p for p in unreadable_as(a.user, entries, base) if not is_dir.get(p)] if dirs else \
+        [p for p in bad if not is_dir.get(p)]
+    errors += grant(a.user, files, False)
+    left = unreadable_as(a.user, entries, base)
+    result.update(changed=True, granted=len(bad) - len(left), remaining=len(left),
+                  remaining_sample=[rel(p) for p in left[:15]], errors=errors[:5])
+    print(json.dumps(result))
+    return 1 if left else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

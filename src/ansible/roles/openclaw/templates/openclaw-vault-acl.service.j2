@@ -1,0 +1,34 @@
+# {{ ansible_managed }}
+# Grants {{ openclaw_user }} read access to the vault by POSIX ACL (ADR-0001 A7), before
+# the drift pack. Split out of openclaw-prep.service on 2026-10-22 (Operator
+# Reference OCP-1): as an ExecStartPre=+ of the sandboxed prep unit, every
+# setfacl failed with "Read-only file system".
+# Pulled in by openclaw-prep.service (Requires=); safe to start by hand:
+#   sudo systemctl start openclaw-vault-acl.service
+# It only adds u:{{ openclaw_user }}:rX entries under vault_path and exits 1 if any
+# file stays unreadable, which stops the drift pack.
+# Status: UNTESTED on quantum.
+[Unit]
+Description=OpenClaw vault read ACL ({{ openclaw_user }})
+RequiresMountsFor={{ openclaw_vault_source }}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/openclaw-vault-acl --user {{ openclaw_user }} --root "{{ vault_path }}"{% for e in openclaw_vault_acl_exclude %} --exclude "{{ e }}"{% endfor %}
+
+# Root, because setfacl on files owned by {{ admin_user }} needs CAP_FOWNER. Writes ACL
+# metadata under the vault only; no network.
+ProtectSystem=strict
+ReadWritePaths={{ openclaw_vault_source }}
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+SystemCallArchitectures=native
+TimeoutStartSec=300

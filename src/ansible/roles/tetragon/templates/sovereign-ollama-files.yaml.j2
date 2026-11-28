@@ -1,0 +1,30 @@
+# {{ ansible_managed }}
+# Every file the Ollama daemon and llama-server open, with what access. This
+# is the source for pruning the [inf] rules in /etc/apparmor.d/ollama: what
+# appears here is needed, what never appears in a working week is not.
+# Observe only. Rate-limited per (binary, file) so a model load does not
+# flood the export.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: sovereign-ollama-files
+spec:
+  kprobes:
+  - call: security_file_open
+    syscall: false
+    return: true
+    args:
+    - index: 0
+      type: file
+    returnArg:
+      index: 0
+      type: int
+    selectors:
+    - matchBinaries:
+      - operator: In
+        values:
+        - {{ tetragon_ollama_daemon }}
+        - {{ tetragon_ollama_runner }}
+      matchActions:
+      - action: Post
+        rateLimit: 1m

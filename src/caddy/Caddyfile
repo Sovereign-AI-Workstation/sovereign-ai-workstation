@@ -1,0 +1,300 @@
+# ==============================================================================
+# SOVEREIGN AI WORKSTATION — CENTRAL REVERSE PROXY (Caddyfile)
+# ==============================================================================
+# Target Host:  Kubuntu 26.04. Caddy runs as a rootless Podman Quadlet
+#               (roles/caddy, decision 2026-10-04), host network, bound to
+#               127.0.0.1 only. It replaced the bare-metal design.
+# Security:     Private PKI via step-ca (roles/pki, also a rootless Quadlet,
+#               https://ca.sovereign.local:9000), TLS 1.3, mTLS on sensitive
+#               endpoints. Paths below are inside the container; the root CA is
+#               mounted read-only at /etc/step-ca/certs/root_ca.crt.
+#
+# --- Port map ----------------------------------------------------------------
+# Kept in step with src/compose/sovereign-stack.yml. Two entries here changed
+# from the first draft:
+#
+#   8080   sovereign-ai-gateway   was unrouted; now Tier A, mTLS
+#   8090   Structurizr Lite       was 8080, which collided with the gateway
+#
+# --- What is deliberately NOT proxied ----------------------------------------
+# llm-hasher on 127.0.0.1:8081 has no site block and must never get one. It is
+# the one service that holds the mapping from surrogate back to plaintext, and
+# it is reached only by the gateway and the Filesystem MCP server over the
+# host's loopback. Giving it a hostname would make it addressable, which is
+# precisely what its threat model excludes.
+#
+# --- Known gap ---------------------------------------------------------------
+# Ollama on 127.0.0.1:11434 is still directly addressable by any process on the
+# host, around this proxy. That is the loopback-bypass finding in the vault
+# README, and it is not fixed here: closing it needs a UNIX socket or a network
+# namespace on the Ollama side, not a Caddy directive.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. GLOBAL CONFIGURATION
+# ------------------------------------------------------------------------------
+{
+	# Every site listens on loopback only. Closes Risk Register §8 (the
+	# TLS-only sites were reachable from the LAN without a client certificate).
+	default_bind 127.0.0.1
+
+	# No global cert_issuer, deliberately. Certificates come from step-ca's ACME
+	# provisioner via the issuer in the two TLS snippets below (section 2).
+	# A global cert_issuer identical to the per-site one makes the Caddyfile
+	# adapter merge every site policy into one catch-all policy without
+	# subjects, and automatic HTTPS then hands *.local names to Caddy's internal
+	# CA ("Caddy Local Authority"). Live 2026-10-05, reproduced with caddy
+	# 2.11.6: with the global option all 12 names were issued by "local"; without
+	# it, one policy lists all 12 names and the only issuer is step-ca, with no
+	# fallback (fail closed). roles/caddy asserts the served chain per host.
+	# TLS-ALPN-01 on :443 only: the HTTP challenge would need :80, which the
+	# unprivileged-port sysctl (443) deliberately does not open.
+
+	# No :80 listener for HTTP->HTTPS redirects, for the same reason.
+	auto_https disable_redirects
+
+	# Loopback-only admin API. The default binds all interfaces. Prometheus
+	# scrapes /metrics here (roles/monitoring_stack).
+	admin 127.0.0.1:2019
+
+	# Request metrics per site on the admin endpoint's /metrics.
+	metrics {
+		per_host
+	}
+
+	# Every log goes to stderr, i.e. the user journal of the Caddy Quadlet,
+	# where Alloy ships it to Loki (2026-10-05; the files under /var/log/caddy
+	# were unreadable to the shipper in a 0700 home directory).
+	log {
+		output stderr
+		format json
+	}
+}
+
+# ------------------------------------------------------------------------------
+# 2. SNIPPETS
+# ------------------------------------------------------------------------------
+# TLS 1.3 is pinned per-site rather than globally: the global options block has
+# no `tls` directive, and a Caddyfile that declares one fails to load.
+
+(tls_internal) {
+	tls {
+		protocols tls1.3
+		issuer acme https://ca.sovereign.local:9000/acme/acme/directory {
+			trusted_roots /etc/step-ca/certs/root_ca.crt
+			disable_http_challenge
+		}
+	}
+}
+
+(tls_mutual) {
+	tls {
+		protocols tls1.3
+		issuer acme https://ca.sovereign.local:9000/acme/acme/directory {
+			trusted_roots /etc/step-ca/certs/root_ca.crt
+			disable_http_challenge
+		}
+		client_auth {
+			mode require_and_verify
+			# Caddy 2.8+. On older builds use:
+			#   trusted_ca_cert_file /etc/step-ca/certs/root_ca.crt
+			trust_pool file /etc/step-ca/certs/root_ca.crt
+		}
+	}
+}
+
+# Host and X-Forwarded-For/-Proto/-Host are passed by reverse_proxy already;
+# setting them again only draws "unnecessary header_up" warnings at load.
+(proxy_headers) {
+	header_up X-Real-IP {remote_host}
+}
+
+# ------------------------------------------------------------------------------
+# 3. SERVICE TIERS
+# ------------------------------------------------------------------------------
+
+# --- TIER A: LOCAL AI GATEWAY -------------------------------------------------
+# The single egress point for model traffic, and the only thing on the
+# workstation holding an upstream API key. mTLS is not optional here: an
+# unauthenticated caller reaching this port gets free use of that key.
+gateway.sovereign.local {
+	import tls_mutual
+
+	reverse_proxy 127.0.0.1:8080 {
+		import proxy_headers
+
+		# Server-sent events must not be buffered, or completions arrive in one
+		# lump at the end instead of token by token.
+		flush_interval -1
+
+		# A long completion with a tool loop can run for minutes.
+		transport http {
+			read_timeout 15m
+			write_timeout 15m
+		}
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER B: SYSTEM INFERENCE RUNNER (OLLAMA) ---------------------------------
+ollama.sovereign.local {
+	import tls_mutual
+
+	reverse_proxy 127.0.0.1:11434 {
+		import proxy_headers
+		flush_interval -1
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER C: DOCUMENT-FIRST WORKSPACE (ANYTHINGLLM) ---------------------------
+anythingllm.sovereign.local {
+	import tls_internal
+
+	reverse_proxy 127.0.0.1:3001 {
+		import proxy_headers
+		# Websockets for live processing output.
+		transport http {
+			dial_timeout 10s
+		}
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER D: AUTONOMOUS AGENT GATEWAY (OPENCLAW) ------------------------------
+openclaw.sovereign.local {
+	import tls_mutual
+
+	reverse_proxy 127.0.0.1:1984 {
+		import proxy_headers
+		flush_interval -1
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER E: PII REDACTION (MICROSOFT PRESIDIO ANALYZER) ----------------------
+# mTLS because raw text is POSTed here for scanning.
+presidio.sovereign.local {
+	import tls_mutual
+
+	reverse_proxy 127.0.0.1:5001 {
+		import proxy_headers
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER F: CREDENTIAL CUSTODY (DATABUNKER) ----------------------------------
+databunker.sovereign.local {
+	import tls_mutual
+
+	reverse_proxy 127.0.0.1:3000 {
+		import proxy_headers
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER G: ARCHITECTURE AS CODE (STRUCTURIZR LITE) --------------------------
+# 8090. The gateway owns 8080.
+modeling.sovereign.local {
+	import tls_internal
+
+	reverse_proxy 127.0.0.1:8090 {
+		import proxy_headers
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER H: OFFLINE DIAGRAM RENDERING (KROKI) --------------------------------
+kroki.sovereign.local {
+	import tls_internal
+
+	reverse_proxy 127.0.0.1:8000 {
+		import proxy_headers
+	}
+}
+
+# --- TIER I: DIAGRAM EDITOR (NIOLESK) -----------------------------------------
+niolesk.sovereign.local {
+	import tls_internal
+
+	reverse_proxy 127.0.0.1:8017 {
+		import proxy_headers
+	}
+}
+
+# --- TIER J: CHAT WORKSPACE (OPEN WEBUI) --------------------------------------
+# Rootless pod (roles/open_webui). TLS plus the app's own login.
+openwebui.sovereign.local {
+	import tls_internal
+
+	reverse_proxy 127.0.0.1:3080 {
+		import proxy_headers
+		flush_interval -1
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER K: RESEARCH NOTEBOOK (OPEN NOTEBOOK) --------------------------------
+# Rootless pod (roles/open_notebook). Only the web UI is proxied; it forwards
+# /api to the API on the pod's own loopback. TLS plus the app's own login.
+notebook.sovereign.local {
+	import tls_internal
+
+	reverse_proxy 127.0.0.1:8502 {
+		import proxy_headers
+		flush_interval -1
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}
+
+# --- TIER L: MONITORING (GRAFANA) ---------------------------------------------
+# Rootless Quadlet (roles/monitoring_stack). TLS plus Grafana's own login.
+# Prometheus (:9090) and Loki (:3100) have no site: loopback only.
+grafana.sovereign.local {
+	import tls_internal
+
+	reverse_proxy 127.0.0.1:3030 {
+		import proxy_headers
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}

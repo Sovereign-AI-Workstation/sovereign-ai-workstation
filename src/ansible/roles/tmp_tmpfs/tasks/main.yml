@@ -1,0 +1,107 @@
+---
+# Status: UNTESTED on quantum.
+#
+# One fstab entry, keyed on /tmp. ansible.posix.mount rewrites only that line
+# (single-space separated; the column alignment of the hand-written line is not
+# kept). state: present writes fstab without mounting; the resize below is done
+# explicitly, so a shrink below current usage is refused with a readable message
+# instead of a mount(8) error. tmpfs keeps its contents across remount.
+- name: Set the /tmp tmpfs row in /etc/fstab
+  ansible.posix.mount:
+    path: /tmp
+    src: tmpfs
+    fstype: tmpfs
+    opts: "{{ tmp_fstab_opts }}"
+    dump: "0"
+    passno: "0"
+    state: present
+    backup: true   # /etc/fstab.<pid>.<date>~ next to it, only when the line changes
+  notify: Reload systemd so tmp.mount matches fstab
+  tags: [tmp]
+
+- name: Verify the whole of /etc/fstab parses
+  ansible.builtin.command:
+    argv: [findmnt, --verify]
+  register: tmp_fstab_verify
+  changed_when: false
+  check_mode: false
+  tags: [tmp, tmp-verify]
+
+- name: Flush the daemon-reload before touching the live mount
+  ansible.builtin.meta: flush_handlers
+  tags: [tmp]
+
+- name: Read the live /tmp mount (type, size, used, in bytes)
+  ansible.builtin.command:
+    argv: [findmnt, --noheadings, --bytes, --output, "FSTYPE,SIZE,USED", --mountpoint, /tmp]
+  register: tmp_live
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: [tmp, tmp-verify]
+
+- name: Compare the live /tmp with tmp_size
+  ansible.builtin.set_fact:
+    _tmp_fstype: "{{ _f[0] }}"
+    _tmp_size_b: "{{ _f[1] | int }}"
+    _tmp_used_b: "{{ _f[2] | int }}"
+    _tmp_target_b: "{{ tmp_size | human_to_bytes }}"
+  vars:
+    _f: "{{ (tmp_live.stdout | default('')).split() + ['none', '0', '0'] }}"
+  tags: [tmp, tmp-verify]
+
+- name: Refuse a size smaller than what /tmp already holds
+  ansible.builtin.assert:
+    that: _tmp_fstype != 'tmpfs' or (_tmp_used_b | int) < (_tmp_target_b | int)
+    fail_msg: >-
+      /tmp holds {{ _tmp_used_b | int | human_readable }}, which does not fit in
+      tmp_size={{ tmp_size }}. Clear /tmp or raise tmp_size; nothing was resized.
+    quiet: true
+  tags: [tmp]
+
+- name: Say so when /tmp is not a tmpfs mount right now
+  ansible.builtin.debug:
+    msg: >-
+      /tmp is currently {{ _tmp_fstype }}, not tmpfs. Nothing is mounted over it
+      live (that would hide its contents); the fstab row takes effect at the next boot.
+  when: _tmp_fstype != 'tmpfs'
+  tags: [tmp]
+
+- name: Report the resize a real run would make
+  ansible.builtin.debug:
+    msg: >-
+      Would resize /tmp from {{ _tmp_size_b | int | human_readable }} to {{ tmp_size }}
+      ({{ _tmp_used_b | int | human_readable }} in use).
+  when:
+    - ansible_check_mode
+    - _tmp_fstype == 'tmpfs'
+    - (_tmp_size_b | int) != (_tmp_target_b | int)
+  tags: [tmp]
+
+- name: Resize the live /tmp tmpfs to tmp_size
+  ansible.builtin.command:
+    argv: [mount, -o, "remount,size={{ tmp_size }}", /tmp]
+  when:
+    - _tmp_fstype == 'tmpfs'
+    - (_tmp_size_b | int) != (_tmp_target_b | int)
+  changed_when: true
+  tags: [tmp]
+
+- name: Re-read /tmp
+  ansible.builtin.command:
+    argv: [findmnt, --noheadings, --bytes, --output, "SIZE,OPTIONS", --mountpoint, /tmp]
+  register: tmp_after
+  changed_when: false
+  check_mode: false
+  when: _tmp_fstype == 'tmpfs' and not ansible_check_mode
+  tags: [tmp, tmp-verify]
+
+- name: Verify the live /tmp size equals tmp_size
+  ansible.builtin.assert:
+    that: (tmp_after.stdout.split()[0] | int) == (_tmp_target_b | int)
+    fail_msg: >-
+      /tmp is {{ tmp_after.stdout.split()[0] | int | human_readable }}, expected
+      {{ tmp_size }}. fstab is set; check `findmnt /tmp`.
+    success_msg: "/tmp is tmpfs, {{ tmp_size }} ({{ tmp_after.stdout.split()[1] }})."
+  when: _tmp_fstype == 'tmpfs' and not ansible_check_mode
+  tags: [tmp, tmp-verify]

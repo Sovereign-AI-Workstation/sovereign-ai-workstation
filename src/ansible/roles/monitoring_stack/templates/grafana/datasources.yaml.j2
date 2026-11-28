@@ -1,0 +1,19 @@
+# {{ ansible_managed }}
+apiVersion: 1
+deleteDatasources:
+  - {name: Prometheus, orgId: 1}
+  - {name: Loki, orgId: 1}
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:{{ ports.prometheus }}
+    isDefault: true
+    editable: false
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://127.0.0.1:{{ ports.loki }}
+    editable: false

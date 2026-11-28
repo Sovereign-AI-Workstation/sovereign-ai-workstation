@@ -1,0 +1,33 @@
+# {{ ansible_managed }}
+global:
+  scrape_interval: {{ monitoring_stack_scrape_interval }}
+  evaluation_interval: {{ monitoring_stack_scrape_interval }}
+  external_labels:
+    host: {{ inventory_hostname }}
+
+scrape_configs:
+{% for t in monitoring_stack_scrape_targets %}
+  - job_name: {{ t.job }}
+    static_configs:
+      - targets: ["{{ t.target }}"]
+{% endfor %}
+
+  # Health probes through the blackbox exporter.
+{% for m in monitoring_stack_probes | map(attribute='module') | unique %}
+  - job_name: probe_{{ m }}
+    metrics_path: /probe
+    params:
+      module: [{{ m }}]
+    static_configs:
+{% for p in monitoring_stack_probes | selectattr('module', 'equalto', m) %}
+      - targets: ["{{ p.url }}"]
+        labels: {service: {{ p.name }}}
+{% endfor %}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: 127.0.0.1:{{ ports.blackbox }}
+{% endfor %}

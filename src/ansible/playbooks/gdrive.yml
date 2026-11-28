@@ -1,0 +1,46 @@
+---
+# Google Drive for operator: pinned rclone (sha256) running `rclone bisync`
+# from a systemd user timer, between ~/GoogleDrive and the gdrive: remote.
+# ~/GoogleDrive is a bind of /srv/sync/GoogleDrive (sync), added to fstab
+# like the OneDrive and Dropbox binds. `make gdrive` (guarded: edits fstab).
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/gdrive.yml
+#   ansible-playbook playbooks/gdrive.yml
+#   ansible-playbook playbooks/gdrive.yml -e gdrive_state=absent   # rollback
+#
+# Not a boundary service and not a cloud model: no listener, no Caddy site, no
+# gateway. It IS an egress path for files (to Google), which §4.1 has not
+# ruled on; the role refuses any sync_dir overlapping the vault or /srv.
+# One manual step remains by nature: `rclone config` (Google sign-in).
+# Status: UNTESTED on quantum.
+- name: Google Drive sync (rclone bisync)
+  hosts: quantum
+  gather_facts: false
+
+  pre_tasks:
+    - name: Gather facts without escalation
+      ansible.builtin.setup:
+      become: false
+      tags: [always]
+
+    - name: Check for cached sudo credentials
+      ansible.builtin.command: sudo -n true
+      become: false
+      register: gd_sudo
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Assert sudo credentials are cached
+      ansible.builtin.assert:
+        that: gd_sudo.rc == 0
+        fail_msg: >-
+          sudo has no cached credentials. Run `sudo -v` and start again within
+          15 minutes (-K does not work with sudo-rs; see ansible.cfg).
+      tags: [always]
+
+  roles:
+    - role: gdrive
+      tags: [gdrive]

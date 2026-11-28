@@ -1,0 +1,175 @@
+---
+# Read-only, fails closed. Reads gathered facts rather than shelling out, so it
+# behaves identically under --check.
+- name: Assert the expected distribution
+  ansible.builtin.assert:
+    that: ansible_distribution in ['Ubuntu', 'Kubuntu']
+    fail_msg: This role encodes mount options and disk serials for quantum only.
+    quiet: true
+
+- name: Assert no boundary service was added to the shared group
+  ansible.builtin.assert:
+    that: quantum_members | intersect(quantum_forbidden_members) | length == 0
+    fail_msg: >-
+      {{ quantum_members | intersect(quantum_forbidden_members) | join(', ') }}
+      must not hold write access to /srv/projects. While H1 stands, a write into
+      the vault is code execution (Risk Register §15). If this is intended,
+      remove the account from quantum_forbidden_members and record why in an ADR.
+    quiet: true
+
+- name: Assert every declared volume is mounted where and as expected
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.mounts | selectattr('mount', 'equalto', item.mount) | list | length == 1
+      - (ansible_facts.mounts | selectattr('mount', 'equalto', item.mount)
+         | map(attribute='fstype') | first) == item.fstype
+    fail_msg: >-
+      {{ item.mount }} is not mounted, or not as {{ item.fstype }}. Re-verify
+      Operator Reference §2 and update storage_volumes in inventory/host_vars/quantum.yml
+      before running this role.
+    quiet: true
+  when: item.mounted | default(true) | bool
+  loop: "{{ storage_volumes }}"
+  loop_control:
+    label: "{{ item.label }}"
+
+# ---------------------------------------------------------------------------
+# Disk identity, read from udev rather than sysfs.
+# ---------------------------------------------------------------------------
+# ansible_facts.devices[*].serial comes from /sys/block/<dev>/device/serial,
+# which NVMe exposes and ATA does not. The previous implementation guarded the
+# comparison with `when: serial | length > 0`, so on 2026-10-03 it ran for
+# Projects and lancedb and SILENTLY SKIPPED Corpora and backups — the two
+# volumes that had just changed device letter. With display_skipped_hosts =
+# false in ansible.cfg, nothing was printed at all. A check whose only purpose
+# is detecting a swapped disk must never skip.
+#
+# lsblk reads ID_SERIAL_SHORT from udev and is uniform across transports. Keying
+# on the partition LABEL rather than the mount point also brings in swap, which
+# never appears in ansible_facts.mounts.
+#
+# Three separate assertions, so a failure says which stage failed: the label is
+# gone, the serial is unreadable, or the serial is wrong. An unreadable serial
+# is a failure, not a pass.
+- name: Read the block topology from udev
+  ansible.builtin.command:
+    argv: [lsblk, --json, --list, --output, 'NAME,LABEL,PKNAME,SERIAL']
+  register: storage_lsblk
+  changed_when: false
+  check_mode: false
+
+- name: Index the block topology
+  ansible.builtin.set_fact:
+    _blk: "{{ (storage_lsblk.stdout | from_json).blockdevices }}"
+
+- name: Map labelled partitions to parent disks, and disks to serials
+  ansible.builtin.set_fact:
+    _label_parent: >-
+      {{ _blk | rejectattr('label', 'none') | rejectattr('label', 'equalto', '')
+         | items2dict(key_name='label', value_name='pkname') }}
+    _disk_serial: >-
+      {{ _blk | rejectattr('serial', 'none') | rejectattr('serial', 'equalto', '')
+         | items2dict(key_name='name', value_name='serial') }}
+
+- name: Assert no filesystem label is duplicated
+  # Labels are now the sole addressing mechanism: /etc/fstab uses them and so do
+  # the assertions below. A LABEL= mount resolves to whichever duplicate the
+  # kernel found first, and items2dict above would keep only the last, hiding
+  # the collision from everything that follows. Relevant on this host because
+  # the two CT120BX500SSD1 are indistinguishable apart from label and serial.
+  ansible.builtin.assert:
+    that: _labels | length == _labels | unique | length
+    fail_msg: >-
+      Duplicate filesystem labels on the bus: {{ _labels | length }} labelled
+      partitions but only {{ _labels | unique | length }} distinct labels
+      ({{ _labels | sort | join(', ') }}). A LABEL= mount is non-deterministic
+      while that is true. Relabel one with e2label or ntfslabel first.
+    quiet: true
+  vars:
+    _labels: >-
+      {{ _blk | rejectattr('label', 'none') | rejectattr('label', 'equalto', '')
+         | map(attribute='label') | list }}
+
+- name: Assert every declared label is present on the bus
+  ansible.builtin.assert:
+    that: item.label in _label_parent
+    fail_msg: >-
+      No partition labelled '{{ item.label }}' exists. Either its disk is absent
+      or the label was lost. Addressing is by label throughout, /etc/fstab
+      included, so this is fatal rather than cosmetic.
+    quiet: true
+  loop: "{{ storage_volumes }}"
+  loop_control:
+    label: "{{ item.label }}"
+
+- name: Assert a serial could be read for the disk carrying each declared label
+  ansible.builtin.assert:
+    that: _label_parent[item.label] in _disk_serial
+    fail_msg: >-
+      '{{ item.label }}' sits on {{ _label_parent[item.label] }}, for which udev
+      reports no serial, so the disk-identity check cannot run. Do not proceed on
+      the assumption that it passed. Read it by hand:
+      lsblk -dno NAME,SERIAL /dev/{{ _label_parent[item.label] }}
+    quiet: true
+  loop: "{{ storage_volumes }}"
+  loop_control:
+    label: "{{ item.label }}"
+
+- name: Assert each volume still sits on the disk it is supposed to
+  ansible.builtin.assert:
+    that: _disk_serial[_label_parent[item.label]] | trim == item.serial
+    fail_msg: >-
+      '{{ item.label }}' sits on {{ _label_parent[item.label] }}, serial
+      '{{ _disk_serial[_label_parent[item.label]] | trim }}', expected
+      '{{ item.serial }}'. The storage layout has changed. Note that a changed
+      device letter or NVMe index is NOT this failure — both rotated on
+      2026-09-27 and again on 2026-10-03 with every serial intact. A changed
+      serial means a disk was swapped, recloned or relabelled.
+    quiet: true
+  loop: "{{ storage_volumes }}"
+  loop_control:
+    label: "{{ item.label }}"
+
+- name: Assert swap is active
+  # The mount assertion exempts swap, so this is the only thing that would
+  # notice it had silently stopped being used.
+  ansible.builtin.assert:
+    that: ansible_facts.swaptotal_mb | int > 0
+    fail_msg: >-
+      No swap is active. LABEL=swap is declared in storage_fstab_entries but left
+      unenforced, so /etc/fstab is not where to look first — check
+      `swapon --show` and the generated systemd swap unit.
+    quiet: true
+
+# No module reports which processes hold a mount, so this one command stays.
+- name: Find out what holds the volumes this role will remount
+  ansible.builtin.command:
+    argv: [fuser, -m, "{{ item.mount }}"]
+  register: storage_holders
+  changed_when: false
+  check_mode: false
+  failed_when: false
+  loop: "{{ storage_volumes | selectattr('fstype', 'equalto', 'ntfs3') | list }}"
+  loop_control:
+    label: "{{ item.mount }}"
+
+- name: Report whether each volume can be remounted or needs a reboot
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.item.mount }}: {{ item.stdout | default('') | split | length }}
+      process(es).
+      {{ 'Free — a umount/mount cycle can apply new options now.'
+         if (item.stdout | default('') | trim | length) == 0
+         else 'Held — new options need a reboot. `fuser -mv ' ~ item.item.mount
+              ~ '` names them; some may be your own shells and editors.' }}
+  loop: "{{ storage_holders.results }}"
+  loop_control:
+    label: "{{ item.item.mount }}"
+
+- name: Stop unless the apply guard was passed
+  ansible.builtin.assert:
+    that: confirm_apply | bool
+    fail_msg: >-
+      Pre-flight passed. Re-run with -e confirm_apply=true to write changes, or
+      with --check --diff to see them first.
+    quiet: true

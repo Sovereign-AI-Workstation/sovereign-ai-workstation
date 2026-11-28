@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Google Drive two-way sync (rclone bisync) of {{ gdrive_sync_dir }}
+Documentation=https://rclone.org/bisync/
+# The user manager cannot start system mounts, so assert instead of Requires:
+# the run fails visibly when the bind is down, rather than syncing an empty dir.
+AssertPathIsMountPoint={{ gdrive_sync_dir_abs }}
+
+[Service]
+Type=oneshot
+ExecStart={{ gdrive_script }}
+TimeoutStartSec={{ gdrive_run_timeout }}
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+UMask=0077

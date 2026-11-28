@@ -1,0 +1,125 @@
+# {{ ansible_managed }}
+# Rendered by roles/ollama to /etc/apparmor.d/{{ ollama_apparmor_profile }}.
+#
+# Named profile for the Ollama DAEMON and its llama-server children. Attached
+# by AppArmorProfile= in ollama.service; it matches no path, so the `ollama`
+# CLI a user runs is not confined by it.
+#
+# Enforce mode by default. Rules are tagged:
+#   [obs]  observed in the 2026-10-04 complain-mode log
+#   [inf]  inferred, not yet observed — that log was rate-limited (H14)
+# The role's smoke test (load, generate, 100% GPU) runs after every change;
+# a DENIED line it reports is the evidence for the next rule. Tetragon's
+# file-open policy for ollama/llama-server is the source for pruning [inf].
+abi <abi/4.0>,
+include <tunables/global>
+
+profile {{ ollama_apparmor_profile }}{{ ' flags=(complain)' if ollama_apparmor_complain | bool else '' }} {
+  include <abstractions/base>
+  include <abstractions/nameservice>       # [inf] DNS for `ollama pull`
+  include <abstractions/ssl_certs>         # [inf] TLS to the registry
+  include <abstractions/{{ apparmor_gpu_abstraction }}>   # KFD, render nodes, topology
+
+  # Root writes into the ntfs3 model store, whose inodes are all owned by the
+  # mount's uid={{ admin_uid }}. [obs] dac_override during `ollama pull`.
+  # Goes away with D2 (User=ollama, quantum group write).
+  capability dac_override,
+  # [obs 2026-10-16] `ollama create` writes a new layer blob, then sets its
+  # mtime (chtimes). On a file owned by the mount's uid that needs CAP_FOWNER;
+  # without it: "chtimes …/blobs/sha256-…: operation not permitted". Same
+  # cause as dac_override above, and goes away with it (D2).
+  capability fowner,
+
+  # :{{ ports.ollama }} listener, llama-server on a loopback port, registry
+  # pulls. Not egress control — that is nftables, D5.
+  network inet stream,                     # [obs] implicitly: the API answered
+  network inet6 stream,                    # [inf]
+  network inet dgram,                      # [inf] DNS
+  network inet6 dgram,                     # [inf] DNS
+  network netlink raw,                     # [inf] Go interface enumeration
+
+  # --- Binaries --------------------------------------------------------------
+  /usr/local/bin/ollama mrix,              # [obs] r on self
+  /usr/local/lib/ollama/ r,
+  /usr/local/lib/ollama/** mr,             # ggml backends, rocm_v7_2 runtime
+  # [obs] exec'd under a null- child profile in complain mode, i.e. no rule
+  # existed. ix keeps it inside this profile.
+  /usr/local/lib/ollama/llama-server ix,
+  /usr/local/lib/ollama/llama-quantize ix, # [inf] `ollama create -q`
+  # Two ROCm trees exist (/opt/rocm is a directory, /opt/rocm-7.2.0 from apt).
+  # Ollama bundles its own; these are read-only in case anything resolves out.
+  /opt/rocm/** mr,                         # [inf]
+  /opt/rocm-*/** mr,                       # [inf]
+
+  # --- Resource detection ----------------------------------------------------
+  owner @{PROC}/@{pid}/cgroup r,           # [obs]
+  owner @{PROC}/@{pid}/mountinfo r,        # [obs]
+  owner @{PROC}/@{pid}/{stat,status,maps,fd/} r,  # [inf] Go runtime
+  @{PROC}/{cpuinfo,meminfo,stat} r,        # [inf] "total 31.3 GiB" in the log
+  /sys/fs/cgroup/system.slice/ollama.service/{cpu.max,memory.max} r,  # [obs] cpu.max
+  # [inf 2026-10-16] Same lookup can land on Tetragon's cgroup2 mount (observed
+  # for ollama-cpu).
+  /run/tetragon/cgroup2/system.slice/ollama.service/{cpu.max,memory.max} r,
+  @{PROC}/sys/net/core/somaxconn r,        # [obs 2026-10-16] Go listener backlog
+  @{sys}/bus/pci/drivers/amdgpu/ r,        # [obs 2026-10-16] GPU discovery lists the driver's devices
+  /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,  # [inf] Go runtime
+
+  # --- Model store and state -------------------------------------------------
+  # Shared with Ollama on Windows. No m: weights are mapped PROT_READ, and
+  # nothing in a writable store should be mapped executable.
+  {{ ollama_models_dir }}/ r,
+  {{ ollama_models_dir }}/** rwk,          # [obs] blobs r (child), pull writes
+  # The root unit has no HOME; Ollama's keypair lands in /root/.ollama.
+  owner /root/.ollama/ rw,                 # [inf]
+  owner /root/.ollama/** rwk,              # [inf]
+  {{ ollama_home }}/ r,                    # D2 home
+  {{ ollama_home }}/** rwk,
+  /tmp/ r,
+  owner /tmp/ollama* rwk,
+  owner /tmp/ollama*/** rwk,
+  # [obs] With only the HIP backend loaded (GGML_BACKEND_PATH, as Ollama sets
+  # it), comgr JIT-compiles kernels for the vision encoder in a scratch dir
+  # /tmp/comgr-<pid>-<n>-<rand>. Refused, the stream setup fails and HIP
+  # segfaults in its cleanup path (2026-10-04, strace of the daemon's launch).
+  owner /tmp/comgr-*/ rw,
+  owner /tmp/comgr-*/** rwk,
+  owner /tmp/CompileSource-*.cli{,.tmp} rw,       # [obs] comgr's source handed to the in-process compiler
+  # [obs 2026-10-16] comgr writes CompileSource-*.cli.tmp first, then renames it.
+  # [obs] Something in the ROCm stack opens /dev/random for writing (entropy
+  # feed). Not needed; denied without logging.
+  deny /dev/random w,
+  # [obs] comgr caches the compiled kernels under $HOME/.cache/comgr
+  # (amdgpu-compiler-*.tmp.o, then renamed). Refused, every kernel compile
+  # fails and HIP segfaults (2026-10-04). HOME is /root while D2 is open and
+  # ollama_home once the daemon runs unprivileged.
+  owner {{ ollama_home if ollama_run_unprivileged else '/root' }}/.cache/ rw,
+  owner {{ ollama_home if ollama_run_unprivileged else '/root' }}/.cache/comgr/ rw,
+  owner {{ ollama_home if ollama_run_unprivileged else '/root' }}/.cache/comgr/** rwk,
+  /opt/ r,                                 # [obs] ROCm probes for /opt/rocm*
+
+  # --- Signals ---------------------------------------------------------------
+  signal (receive) peer=unconfined,        # systemd stop/restart
+  signal (send, receive) peer={{ ollama_apparmor_profile }},  # daemon <-> llama-server
+
+  # --- Explicit denials (logged even in enforce, never allowed) --------------
+  # [obs 2026-10-16] llama-server opens the root directory, its working
+  # directory as a service (ggml scanning cwd for backend libraries). The
+  # backend it needs loads anyway; denied quietly.
+  deny / r,
+  # [obs 2026-10-16] ollama and llama-server ask for CAP_SYS_ADMIN at start-up
+  # (5 denials, GPU discovery; serving works without it). Never granted: it is
+  # most of root. Denied quietly.
+  deny capability sys_admin,
+  # [obs 2026-10-16] Vulkan loader layer probe at start-up. Inference runs on
+  # ROCm (HIP backend only, GGML_BACKEND_PATH); denied quietly.
+  deny /etc/vulkan/** r,
+  deny /usr/share/vulkan/** r,
+  deny /home/*/.ssh/** rw,
+  deny /home/*/.gnupg/** rw,
+  deny /root/.ssh/** rw,
+  deny /etc/credstore/** rw,
+  deny /etc/step-ca/** rw,
+  deny /var/backups/** rw,
+  # The vault shares the volume with the model store.
+  deny "{{ vault_path }}/**" rw,
+}

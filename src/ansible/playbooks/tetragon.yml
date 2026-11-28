@@ -1,0 +1,13 @@
+---
+# Tetragon eBPF runtime observability, plus one in-kernel enforcement policy
+# (llama-server stays on loopback). GUARDED: a root agent that loads eBPF and
+# can kill processes. Pin tetragon_sha256 in host_vars first.
+#
+#   sudo -v && ansible-playbook --check --diff playbooks/tetragon.yml
+#
+# Events: /var/log/tetragon/tetragon.log (JSON), or live: sudo tetra getevents -o compact
+- name: Tetragon
+  hosts: quantum
+  roles:
+    - role: tetragon
+      tags: [tetragon]

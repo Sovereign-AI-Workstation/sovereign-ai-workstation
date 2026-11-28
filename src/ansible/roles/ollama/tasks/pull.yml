@@ -1,0 +1,59 @@
+---
+# Pulls ollama_pull_models that are missing from the store, through the daemon
+# (the only process here that talks to the model registry). Runs before
+# smoke.yml, which never pulls and would otherwise fail on a fresh default.
+# Fails closed: a failed pull stops the play; nothing falls back to another model.
+#
+# 2026-10-15: the store check now runs in check mode too (read-only), and a
+# pending pull is reported as a change there. Before, the whole block was
+# skipped in check mode, so bin/converge's dry run saw changed=0 and called the
+# step converged with models missing — the BND-1 failure mode. The inventory
+# now pulls the whole ollama_catalogue (~70 GB on a fresh store).
+# Status: UNTESTED (written 2026-10-10, check-mode report 2026-10-15).
+- name: Check which models the store already has
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.ollama }}/api/show"
+    method: POST
+    body_format: json
+    body: {model: "{{ item }}"}
+    status_code: [200, 404]
+    use_proxy: false
+  loop: "{{ ollama_pull_models }}"
+  register: ollama_pull_present
+  check_mode: false
+  # A daemon that is not up yet (first install, dry run) counts every model as
+  # missing. In a real run the pull below then fails loudly.
+  failed_when: false
+
+- name: Work out what to pull
+  ansible.builtin.set_fact:
+    ollama_pull_missing: >-
+      {{ ollama_pull_present.results | rejectattr('status', 'equalto', 200)
+         | map(attribute='item') | list }}
+
+- name: Report the pulls (a change, so a dry run does not call this converged)
+  ansible.builtin.debug:
+    msg: "To pull: {{ ollama_pull_missing | join(', ') if ollama_pull_missing else 'nothing' }}"
+  changed_when: ollama_pull_missing | length > 0
+
+- name: Pull the missing ones (minutes each; nothing streams back)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.ollama }}/api/pull"
+    method: POST
+    body_format: json
+    body: {model: "{{ item }}", stream: false}
+    timeout: "{{ ollama_pull_timeout }}"
+    use_proxy: false
+  loop: "{{ ollama_pull_missing }}"
+  changed_when: true
+  when: not ansible_check_mode
+
+# The daemon starts (and ollama-preload runs) before this file, so on a fresh
+# host the preload failed for want of the model. Run it again now.
+- name: Run the preload again if a model was just pulled
+  ansible.builtin.systemd_service:
+    name: ollama-preload
+    state: restarted
+  when:
+    - not ansible_check_mode
+    - ollama_pull_missing | length > 0

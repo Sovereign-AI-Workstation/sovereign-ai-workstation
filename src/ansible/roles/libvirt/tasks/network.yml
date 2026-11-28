@@ -1,0 +1,52 @@
+---
+# The NAT network `default` (virbr0, dnsmasq on 192.168.122.1, ip_forward=1).
+# libvirt_default_network: false -> defined but never autostarted or running.
+# Guests get passt interfaces instead. Turning it on is an Invariant 3
+# exception (dnsmasq listens on virbr0) and gives guests direct egress, which
+# §4.1 has not ruled on; declare it in host_vars, not here.
+- name: Read the default network
+  ansible.builtin.command:
+    argv: [virsh, -c, "{{ libvirt_uri }}", net-info, default]
+  register: libvirt_net_info
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not (ansible_check_mode and libvirt_missing | length > 0)
+
+- name: Record the default network state
+  ansible.builtin.set_fact:
+    libvirt_net_exists: "{{ (libvirt_net_info.rc | default(1)) == 0 }}"
+    libvirt_net_active: "{{ libvirt_net_info.stdout | default('') is search('Active:\\s+yes') }}"
+    libvirt_net_autostart: "{{ libvirt_net_info.stdout | default('') is search('Autostart:\\s+yes') }}"
+
+- name: Keep the default network off
+  when: not libvirt_default_network | bool and libvirt_net_exists | bool
+  block:
+    - name: Disable autostart of the default network
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", net-autostart, --disable, default]
+      changed_when: true
+      when: libvirt_net_autostart | bool
+
+    - name: Stop the default network
+      # Fails if a running guest is attached to it; that is the signal to
+      # move the guest to passt first.
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", net-destroy, default]
+      changed_when: true
+      when: libvirt_net_active | bool
+
+- name: Run the default network (declared exception)
+  when: libvirt_default_network | bool and libvirt_net_exists | bool
+  block:
+    - name: Autostart the default network
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", net-autostart, default]
+      changed_when: true
+      when: not libvirt_net_autostart | bool
+
+    - name: Start the default network
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", net-start, default]
+      changed_when: true
+      when: not libvirt_net_active | bool

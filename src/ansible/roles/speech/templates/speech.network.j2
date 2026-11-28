@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+# No egress for the speech service (invariant 1; see roles/speech/defaults).
+[Network]
+NetworkName={{ speech_network }}
+Internal=true

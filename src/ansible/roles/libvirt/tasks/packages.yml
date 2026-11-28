@@ -1,0 +1,40 @@
+---
+# The packages start libvirtd from their postinst, and libvirt-daemon-config-
+# network symlinks the NAT network into autostart on first install. Started
+# before this role configures it, that means virbr0 + dnsmasq on a non-loopback
+# address and net.ipv4.ip_forward=1, plus a libvirt-sock with auth none.
+# policy-rc.d (exit 101) makes deb-systemd-invoke skip every start/restart for
+# the length of this one transaction; enablement still happens. access.yml
+# starts the units once the configuration is in place.
+- name: Install with service starts held back
+  when: libvirt_missing | length > 0
+  block:
+    - name: Hold back service starts (policy-rc.d)
+      ansible.builtin.copy:
+        dest: /usr/sbin/policy-rc.d
+        content: |
+          #!/bin/sh
+          # Written by roles/libvirt for one apt transaction; removed in `always`.
+          exit 101
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the libvirt/QEMU packages
+      ansible.builtin.apt:
+        name: "{{ libvirt_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Drop the default network's autostart link before libvirtd first starts
+      ansible.builtin.file:
+        path: /etc/libvirt/qemu/networks/autostart/default.xml
+        state: absent
+      when: not libvirt_default_network | bool
+
+  always:
+    - name: Release service starts
+      ansible.builtin.file:
+        path: /usr/sbin/policy-rc.d
+        state: absent

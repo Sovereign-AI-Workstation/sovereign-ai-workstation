@@ -1,0 +1,56 @@
+---
+# Second, CPU-only Ollama instance (Phase 1, 2026-10-16). Serves the apps'
+# embedding and autocomplete models from system RAM so the GPU holds the chat
+# model alone. Status: UNTESTED on quantum.
+#
+# Why a second daemon and not `num_gpu 0` on the first: the GPU instance's
+# scheduler would still count these models against MAX_LOADED_MODELS and evict
+# the chat model, and "0 layers" does not guarantee zero VRAM (llama.cpp can
+# still offload large prompt batches). Here the GPU does not exist for the
+# process: PrivateDevices=yes hides /dev/kfd and /dev/dri.
+#
+# Reader only. It shares the GPU instance's store (ollama_models_dir) read-only
+# and never pulls or prunes; the GPU instance stays the only writer. That also
+# lets it run as a DynamicUser instead of root: the ntfs3 store is
+# world-readable (fmask 0113, dmask 0002), so D2 does not apply here.
+
+# false = stop and remove the instance; the apps fall back to apps_ollama_url.
+ollama_cpu_enabled: true
+
+ollama_cpu_unit: ollama-cpu
+ollama_cpu_apparmor_profile: ollama-cpu
+# Enforce, like the GPU instance (AA-1). The verify step fails closed with the
+# DENIED lines if the profile is too tight; true is a diagnosis escape hatch.
+ollama_cpu_apparmor_complain: false
+ollama_cpu_state_dir: /var/lib/ollama-cpu
+
+# CPU budget (revised 2026-10-16 after the first run). Ollama does NOT size its
+# thread pool from cpu.max: it used n_threads = 12 (physical cores) under a
+# 600 % quota, i.e. 12 threads throttled into 6 CPUs' worth of time. Pin the
+# unit to 6 physical cores instead and let it use their 12 hardware threads.
+# 5900X numbering (lscpu -e, 16 Oct): CPU n and n+12 are siblings of core n.
+# Cores 6-11 -> CPUs 6-11,18-23. Speech (8 threads) and the rest stay unpinned.
+ollama_cpu_allowed_cpus: "6-11,18-23"
+# Optional extra cap on top of the pinning; "" = none.
+ollama_cpu_quota_percent: ""
+ollama_cpu_memory_high: 8G
+ollama_cpu_memory_max: 12G
+
+ollama_cpu_env:
+  OLLAMA_HOST: "127.0.0.1:{{ ports.ollama_cpu }}"
+  OLLAMA_MODELS: "{{ ollama_models_dir }}"
+  OLLAMA_NOPRUNE: "1"               # never touch the shared store
+  OLLAMA_KEEP_ALIVE: "-1"           # resident until evicted; ~1.3 GB of RAM
+  OLLAMA_MAX_LOADED_MODELS: "2"     # embedding + autocomplete
+  OLLAMA_NUM_PARALLEL: "2"          # an ingest burst and a keystroke at once
+  OLLAMA_CONTEXT_LENGTH: "8192"
+  # Second guard behind PrivateDevices: even a leaked device would not be used.
+  ROCR_VISIBLE_DEVICES: "-1"
+  HIP_VISIBLE_DEVICES: "-1"
+  HOME: "{{ ollama_cpu_state_dir }}"
+
+# Models this instance must serve; verified on every run. Must already be in
+# the store (roles/ollama and apps_base pull through the GPU instance).
+ollama_cpu_embedding_model: "{{ apps_embedding_model }}"
+ollama_cpu_completion_model: "{{ apps_autocomplete_model }}"
+ollama_cpu_verify_timeout: 300

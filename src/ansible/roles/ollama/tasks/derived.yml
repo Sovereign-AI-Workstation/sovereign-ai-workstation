@@ -1,0 +1,174 @@
+---
+# Models derived from a registry tag already in the store (2026-10-15), e.g.
+# qwen25-32b-q4km-8k FROM qwen2.5:32b with num_ctx baked. Unlike models.yml
+# (local GGUFs, ~60 GiB of copies, `make models` only), a derivative shares its
+# source's blobs: POST /api/create {from, parameters} writes a manifest and a
+# params layer, nothing more, and needs no Modelfile on disk.
+#
+# Converged = the name exists and its num_ctx equals the declared one. A later
+# re-pull of the source tag does not refresh the derivative; `ollama rm` it and
+# re-run to rebase.
+# Status: UNTESTED on quantum. The /api/show "parameters" format (one
+# "key<spaces>value" per line) is long-standing but was not re-read for 0.34.0;
+# if it ever stops matching, the derivative is re-created on every run (changed
+# every time), which is loud, not silent.
+- name: Assert every derivative names a pulled source and a context
+  ansible.builtin.assert:
+    that:
+      - item.from in ollama_pull_models
+      - (item.num_ctx | int) > 0
+      - item.name not in ollama_pull_models
+    fail_msg: >-
+      {{ item.name }}: `from` ({{ item.from }}) must be in ollama_pull_models,
+      num_ctx must be set, and the name must not collide with a pulled tag.
+    quiet: true
+  loop: "{{ ollama_derived_models }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Read each derivative's current parameters
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.ollama }}/api/show"
+    method: POST
+    body_format: json
+    body: {model: "{{ item.name }}"}
+    status_code: [200, 404]
+    use_proxy: false
+  loop: "{{ ollama_derived_models }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: ollama_derived_show
+  check_mode: false
+  failed_when: false
+
+- name: Start from an empty work list
+  ansible.builtin.set_fact:
+    ollama_derived_todo: []
+
+- name: Work out which derivatives to (re)create
+  ansible.builtin.set_fact:
+    ollama_derived_todo: "{{ ollama_derived_todo + [item.item] }}"
+  loop: "{{ ollama_derived_show.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  # Recreate when num_ctx differs, or when a text_only derivative still
+  # reports the vision capability (i.e. it still carries the projector).
+  when: >-
+    ((((item.json.parameters | default('')) if item.status == 200 else '')
+      | regex_search('(?m)^num_ctx\\s+(\\d+)', '\\1') | default([''], true) | first | string)
+     != (item.item.num_ctx | string))
+    or ((item.item.text_only | default(false) | bool)
+        and ('vision' in ((item.json.capabilities | default(['vision'])) if item.status == 200 else ['vision'])))
+
+- name: Report the derivatives (a change, so a dry run does not call this converged)
+  ansible.builtin.debug:
+    msg: "To create: {{ ollama_derived_todo | map(attribute='name') | join(', ') if ollama_derived_todo else 'nothing' }}"
+  changed_when: ollama_derived_todo | length > 0
+
+- name: Create the derivatives
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.ollama }}/api/create"
+    method: POST
+    body_format: json
+    # One expression, so num_ctx stays an integer. Written as nested YAML, the
+    # templated value arrives as the string "8192" (caught against a mock API,
+    # ansible-core 2.17, 2026-10-15).
+    body: "{{ {'model': item.name, 'from': item.from, 'parameters': {'num_ctx': item.num_ctx | int}, 'stream': false} }}"
+    timeout: 600
+    use_proxy: false
+  # text_only derivatives are built below, from a Modelfile.
+  loop: "{{ ollama_derived_todo | rejectattr('text_only', 'defined') | list
+            + (ollama_derived_todo | selectattr('text_only', 'defined') | rejectattr('text_only') | list) }}"
+  loop_control:
+    label: "{{ item.name }} FROM {{ item.from }} num_ctx={{ item.num_ctx }}"
+  register: ollama_derived_create
+  changed_when: true
+  failed_when: >-
+    ollama_derived_create.status | default(0) != 200
+    or (ollama_derived_create.json.status | default('')) != 'success'
+  when: not ansible_check_mode
+
+# --- Text-only derivatives (2026-10-16) --------------------------------------
+# A vision model's projector is a separate layer (mediaType
+# application/vnd.ollama.image.projector) that /api/create {from} copies along,
+# and Ollama loads it into VRAM with the model (qwen3.8:27b: 888 MiB on disk,
+# ~1.1 GiB resident). A text_only derivative is built from the source's own
+# Modelfile minus the FROM line that names the projector blob, so RENDERER,
+# PARSER and every PARAMETER carry over (tool calling depends on them).
+# `ollama create` hashes the remaining blob (~16 GB read, seconds when cached)
+# and finds it already in the store: no copy.
+- name: List the text-only derivatives
+  ansible.builtin.set_fact:
+    ollama_textonly: "{{ ollama_derived_models | selectattr('text_only', 'defined') | selectattr('text_only') | list }}"
+
+- name: Create the text-only derivatives (no vision projector)
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      export OLLAMA_HOST=127.0.0.1:{{ ports.ollama }}
+      mf=$(mktemp); trap 'rm -f "$mf"' EXIT
+      proj=$(jq -r '.layers[] | select(.mediaType=="application/vnd.ollama.image.projector") | .digest' {{ _manifest | quote }} | sed 's/:/-/')
+      /usr/local/bin/ollama show --modelfile {{ item.from | quote }} \
+        | { if [ -n "$proj" ]; then grep -v "^FROM .*/blobs/${proj}\$"; else cat; fi; } \
+        | grep -v '^PARAMETER num_ctx ' > "$mf"
+      echo "PARAMETER num_ctx {{ item.num_ctx | int }}" >> "$mf"
+      # Count path FROMs only: a LICENSE block may hold lines starting with "FROM ".
+      n=$(grep -c '^FROM /' "$mf"); [ "$n" -eq 1 ] || { echo "expected 1 FROM after removing the projector, got $n" >&2; exit 1; }
+      /usr/local/bin/ollama create {{ item.name | quote }} -f "$mf"
+  vars:
+    _n: "{{ item.from.split(':')[0] }}"
+    _t: "{{ item.from.split(':')[1] if ':' in item.from else 'latest' }}"
+    _manifest: >-
+      {{ ollama_models_dir }}/manifests/{{ _n if (_n.split('/') | length) > 2
+         else ('registry.ollama.ai/' ~ _n if (_n.split('/') | length) == 2 else 'registry.ollama.ai/library/' ~ _n) }}/{{ _t }}
+  loop: "{{ ollama_derived_todo | selectattr('text_only', 'defined') | selectattr('text_only') | list }}"
+  loop_control:
+    label: "{{ item.name }} FROM {{ item.from }} (text only) num_ctx={{ item.num_ctx }}"
+  changed_when: true
+  when: not ansible_check_mode
+
+- name: Read each text-only derivative's capabilities
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.ollama }}/api/show"
+    method: POST
+    body_format: json
+    body: {model: "{{ item.name }}"}
+    use_proxy: false
+  loop: "{{ ollama_textonly }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: ollama_textonly_derived
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Read each text-only source's capabilities
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.ollama }}/api/show"
+    method: POST
+    body_format: json
+    body: {model: "{{ item.from }}"}
+    use_proxy: false
+  loop: "{{ ollama_textonly }}"
+  loop_control:
+    label: "{{ item.from }}"
+  register: ollama_textonly_source
+  check_mode: false
+  when: not ansible_check_mode
+
+# Same capabilities as the source minus vision: a lost `tools` would silently
+# stop the gateway offering MCP tools to the default model (D10).
+- name: Assert each text-only derivative is the source minus vision
+  ansible.builtin.assert:
+    that:
+      - "'vision' not in _d"
+      - (_s | reject('equalto', 'vision') | sort | list) == (_d | sort | list)
+    fail_msg: "{{ item.0.item.name }}: capabilities {{ _d }}, source {{ item.0.item.from }} has {{ _s }}."
+    quiet: true
+  vars:
+    _d: "{{ item.0.json.capabilities | default([]) }}"
+    _s: "{{ item.1.json.capabilities | default([]) }}"
+  loop: "{{ ollama_textonly_derived.results | zip(ollama_textonly_source.results) | list }}"
+  loop_control:
+    label: "{{ item.0.item.name }}"
+  when: not ansible_check_mode

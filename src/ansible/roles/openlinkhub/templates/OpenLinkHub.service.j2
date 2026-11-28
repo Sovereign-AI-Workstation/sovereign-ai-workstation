@@ -1,0 +1,32 @@
+# {{ ansible_managed }}
+# roles/openlinkhub/templates/OpenLinkHub.service.j2 -> {{ openlinkhub_unit_path }}
+#
+# Runs as the dedicated {{ openlinkhub_service_user }} account, never root: the udev
+# rules give that account ownership of the Corsair HID nodes.
+#
+# Ch 5 §5C proposed ProtectSystem=full and ProtectHome=read-only. Both would
+# block the writes the daemon makes to {{ openlinkhub_prefix }}, where its database
+# lives. Do not add them without moving the state out first.
+#
+# After=sleep.target is inherited from the unit that was already on this host.
+# It is a no-op at boot (sleep.target is not in the boot transaction); upstream
+# handles resume with the resumeDelay setting in config.json instead. Left
+# unchanged because it is harmless and its purpose has not been established.
+[Unit]
+Description=Open source interface for iCUE LINK System Hub, Corsair AIOs and Hubs
+Documentation=https://github.com/{{ openlinkhub_repo }}
+After=sleep.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+User={{ openlinkhub_service_user }}
+Group={{ openlinkhub_service_group }}
+WorkingDirectory={{ openlinkhub_prefix }}
+ExecStart={{ openlinkhub_binary }}
+ExecReload=/bin/kill -s HUP $MAINPID
+RestartSec=5
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

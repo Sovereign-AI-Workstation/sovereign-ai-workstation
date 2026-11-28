@@ -1,0 +1,3 @@
+---
+# No dependencies. udev and systemd-logind ship with the base system.
+dependencies: []

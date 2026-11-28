@@ -1,0 +1,16 @@
+---
+# Hermes Agent (Nous Research) as a fenced local agent harness. NOT part of
+# `make`; guarded:
+#
+#   make plan-hermes     pins (bin/hermes-pin), then dry run
+#   make hermes          pins, shows the diff, asks, applies, verifies
+#   make verify-hermes   re-run the sandbox probe (read-only)
+#   hermes               start a session (operator), fenced, as user hermes
+#
+# Runtime reach: the gateway on 127.0.0.1 (Claude tokenized, local models) and
+# GitHub's published ranges. Nothing else. Change record:
+# Automation/hermes-agent-change-record.md. Status: UNTESTED on quantum.
+- name: Hermes Agent
+  hosts: quantum
+  roles:
+    - {role: hermes_agent, tags: [hermes]}

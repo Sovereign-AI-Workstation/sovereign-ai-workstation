@@ -1,0 +1,9 @@
+---
+- name: Update GRUB
+  ansible.builtin.command: update-grub
+  changed_when: true
+
+- name: Rebuild initramfs
+  # dracut since 18 Oct (reinstall runbook 8.4); update-initramfs no longer exists
+  ansible.builtin.command: dracut -f --regenerate-all
+  changed_when: true

@@ -1,0 +1,34 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Speaches, local speech-to-text and text-to-speech (rootless, CPU, loopback only, no egress)
+RequiresMountsFor={{ speech_root }}
+
+[Container]
+ContainerName=speech
+Image={{ speech_image | regex_replace(':[^:/]+$', '') }}@{{ speech_image_digest }}
+# Internal network: no route out. Only 127.0.0.1:{{ ports.speech }} is published.
+Network={{ speech_network }}.network
+PublishPort=127.0.0.1:{{ ports.speech }}:{{ speech_container_port }}
+UserNS=keep-id:uid=1000,gid=1000
+Volume={{ speech_root }}/hub:{{ speech_hf_cache }}
+NoNewPrivileges=true
+# Models were fetched by the warm-up; read them from the cache only.
+Environment=HF_HUB_OFFLINE=1
+Environment=HF_HUB_DISABLE_TELEMETRY=1
+Environment=DO_NOT_TRACK=1
+# No Gradio UI: it has no auth and nothing needs it.
+Environment=ENABLE_UI=false
+Environment=LOG_LEVEL=info
+Environment=WHISPER__INFERENCE_DEVICE=cpu
+Environment=WHISPER__COMPUTE_TYPE={{ speech_whisper_compute_type }}
+Environment=WHISPER__CPU_THREADS={{ speech_whisper_cpu_threads }}
+Environment=WHISPER__TTL={{ speech_model_ttl }}
+# No API_KEY: loopback only, like Ollama and ComfyUI (invariant 5 applies).
+# A key would have to be an environment variable, which invariant 4 forbids.
+
+[Service]
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

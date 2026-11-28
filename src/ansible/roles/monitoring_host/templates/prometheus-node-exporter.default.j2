@@ -1,0 +1,4 @@
+# {{ ansible_managed }}
+# Loopback only (invariant 3). systemd: unit states for the system manager.
+# textfile: GPU (quantum-gpu-metrics.timer), NVMe, SMART and apt collectors.
+ARGS="--web.listen-address=127.0.0.1:{{ ports.node_exporter }} --collector.systemd --collector.textfile.directory={{ monitoring_host_textfile_dir }}"

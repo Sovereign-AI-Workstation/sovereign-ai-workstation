@@ -1,0 +1,12 @@
+{% set c = monitoring_stack_containers | selectattr('name', 'equalto', 'blackbox') | first %}
+{% include 'quadlets/_head.j2' %}
+ReadOnly=true
+Volume={{ monitoring_stack_config | expanduser }}/blackbox:/etc/blackbox:ro
+Volume={{ monitoring_stack_root_ca }}:/etc/blackbox/root_ca.crt:ro
+Exec=--config.file=/etc/blackbox/blackbox.yml --web.listen-address=127.0.0.1:{{ ports.blackbox }}
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

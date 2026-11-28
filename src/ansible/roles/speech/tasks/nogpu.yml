@@ -1,0 +1,37 @@
+---
+# Phase 2 (2026-10-16): the speech service is CPU-only by construction (no
+# device in the Quadlet). Prove it on every run: no GPU device inside the
+# container, and no process of it holds a KFD context (i.e. VRAM).
+# Status: UNTESTED on quantum. Read-only.
+- name: Look for GPU devices inside the speech container
+  become: false
+  ansible.builtin.command:
+    argv: [podman, exec, speech, sh, -c, "ls -d /dev/kfd /dev/dri 2>/dev/null || true"]
+  register: speech_gpu_devs
+  changed_when: false
+
+- name: Find KFD (GPU) processes that belong to the speech container
+  become: false
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: >-
+      set -o pipefail;
+      id=$(podman inspect speech --format '{{ '{{' }}.Id{{ '}}' }}');
+      for p in /sys/class/kfd/kfd/proc/*; do
+        [ -e "$p" ] || continue; pid=${p##*/};
+        grep -qs "$id" /proc/$pid/cgroup && echo "$pid";
+      done; true
+  register: speech_gpu_pids
+  changed_when: false
+
+- name: Assert speech runs without the GPU
+  ansible.builtin.assert:
+    that:
+      - speech_gpu_devs.stdout | trim | length == 0
+      - speech_gpu_pids.stdout | trim | length == 0
+    fail_msg: >-
+      The speech container sees GPU devices ({{ speech_gpu_devs.stdout | trim }})
+      or holds VRAM (pids {{ speech_gpu_pids.stdout | trim }}). It must stay CPU-only:
+      the GPU budget is the chat model's. Check speech.container for AddDevice=.
+    success_msg: speech is CPU-only (no /dev/kfd, /dev/dri, no KFD context)
+    quiet: true

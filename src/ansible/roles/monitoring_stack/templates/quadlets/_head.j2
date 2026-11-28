@@ -1,0 +1,24 @@
+{# Shared [Unit]/[Container] head; expects `c` (the monitoring_stack_containers item). #}
+# {{ ansible_managed }}
+[Unit]
+Description={{ c.name }} (monitoring, rootless, loopback)
+Wants=network-online.target
+{% if c.requires is defined %}
+Requires={{ c.requires }}
+After={{ c.requires }}
+{% endif %}
+
+[Container]
+ContainerName={{ c.name }}
+{% set v = c.name | replace('-', '_') %}
+Image={{ lookup('vars', v ~ '_image') | regex_replace(':[^:/]+$', '') }}@{{ lookup('vars', v ~ '_image_digest') }}
+# Host network: scrapes and probes reach the host's 127.0.0.1. The listen
+# address below is loopback; roles/monitoring_stack asserts it after start.
+Network=host
+{% for h in caddy_hosts %}
+AddHost={{ h }}:127.0.0.1
+{% endfor %}
+UserNS=keep-id:uid={{ c.uid }},gid={{ c.uid }}
+NoNewPrivileges=true
+DropCapability=ALL
+

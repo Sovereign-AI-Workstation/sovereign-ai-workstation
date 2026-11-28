@@ -1,0 +1,54 @@
+#!/bin/bash
+# /usr/local/libexec/ollama-preload — managed by roles/ollama.
+# Status: UNTESTED on quantum.
+# Loads OLLAMA_PRELOAD_MODEL after the daemon is up. Never pulls. A failure
+# here does not stop ollama.service; it is visible in `systemctl status
+# ollama-preload` and the journal.
+set -euo pipefail
+
+fail() { echo "ollama-preload: $*" >&2; exit 1; }
+
+model="${OLLAMA_PRELOAD_MODEL:-}"
+if [[ -z "$model" ]]; then echo "ollama-preload: OLLAMA_PRELOAD_MODEL empty, nothing to load"; exit 0; fi
+[[ "$model" =~ ^[A-Za-z0-9._:/-]+$ ]] || fail "illegal model name"
+[[ "$model" != claude-* ]]            || fail "claude-* is the cloud namespace"
+
+host="${OLLAMA_HOST:-}"
+[[ "$host" =~ ^(127\.0\.0\.1|\[::1\]):[0-9]{1,5}$ ]] || fail "OLLAMA_HOST='${host}' is not loopback"
+base="http://${host}"
+timeout="${OLLAMA_PRELOAD_TIMEOUT:-600}"
+[[ "$timeout" =~ ^[0-9]+$ ]] || fail "OLLAMA_PRELOAD_TIMEOUT must be an integer"
+
+for _ in $(seq 1 90); do
+  curl -fsS -m 2 "${base}/api/version" >/dev/null 2>&1 && break
+  sleep 1
+done
+curl -fsS -m 2 "${base}/api/version" >/dev/null || fail "API at ${base} not answering after 90 s"
+
+code=$(curl -sS -m 30 -o /dev/null -w '%{http_code}' -X POST "${base}/api/show" \
+        -d "$(jq -nc --arg m "$model" '{model:$m}')")
+[[ "$code" == 200 ]] || fail "model '${model}' not in the store (HTTP ${code}); the unit never pulls"
+
+keep="${OLLAMA_PRELOAD_KEEP_ALIVE:--1}"
+if   [[ "$keep" =~ ^-?[0-9]+$ ]];    then keep_json="$keep"
+elif [[ "$keep" =~ ^[0-9]+[smh]$ ]]; then keep_json="\"${keep}\""
+else fail "OLLAMA_PRELOAD_KEEP_ALIVE='${keep}' must be an integer or like 24h"; fi
+
+opts='{}'
+if [[ -n "${OLLAMA_PRELOAD_NUM_CTX:-}" ]]; then
+  [[ "$OLLAMA_PRELOAD_NUM_CTX" =~ ^[0-9]+$ ]] || fail "OLLAMA_PRELOAD_NUM_CTX must be an integer"
+  opts=$(jq -nc --argjson n "$OLLAMA_PRELOAD_NUM_CTX" '{num_ctx:$n}')
+fi
+
+# An empty prompt loads the model without generating. Chat/completion models only.
+body=$(jq -nc --arg m "$model" --argjson k "$keep_json" --argjson o "$opts" \
+        '{model:$m, keep_alive:$k, options:$o, stream:false}')
+curl -fsS -m "$timeout" -X POST "${base}/api/generate" -d "$body" >/dev/null \
+  || fail "load of '${model}' failed or timed out after ${timeout} s"
+
+# Fail closed on a silent CPU spill (the H14 failure mode).
+ps=$(curl -fsS -m 10 "${base}/api/ps")
+jq -e --arg m "$model" '.models[] | select(.name==$m or .model==$m) | (.size_vram == .size)' <<<"$ps" >/dev/null \
+  || fail "'${model}' is resident but NOT fully in VRAM — check ollama ps"
+
+echo "ollama-preload: ${model} resident, 100% GPU (num_ctx=${OLLAMA_PRELOAD_NUM_CTX:-default}, keep_alive=${keep})"

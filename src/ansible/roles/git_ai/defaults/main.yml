@@ -1,0 +1,27 @@
+---
+# git ai: commit messages from a local Ollama model (Automation/git-ai-runbook.md).
+# User-level only: ~/.local/bin/git-ai-commit and ~/.gitconfig of the invoking
+# user. No sudo, no services. Status: tested in a scratch HOME, UNTESTED on quantum.
+
+# Keep num_ctx equal to the context the model was created with
+# (src/ollama-modelfiles/); a mismatch reloads the model on every call.
+git_ai_model: qwen38-27b-text-32k:latest
+git_ai_num_ctx: 32768
+git_ai_max_chars: 24000
+git_ai_endpoint: "http://127.0.0.1:{{ ports.ollama }}"
+
+git_ai_src: "{{ role_path }}/../../../git-ai/git-ai-commit"
+# `~`, not ansible_env.HOME: apps.yml gathers facts with become, so HOME there is /root.
+git_ai_bin_dir: ~/.local/bin
+# What the alias calls; git's shell expands $HOME for the user running git.
+git_ai_bin_shell: "{{ git_ai_bin_dir | regex_replace('^~', '$HOME') }}/git-ai-commit"
+
+# Fail the run if Ollama is unreachable or the model is not pulled.
+git_ai_verify_model: true
+
+# The pre-existing alias.cm pipes staged diffs to GitHub Copilot (cloud egress,
+# invariant 1). Decision pending, so the default leaves it alone and warns.
+#   keep     leave it, warn if it points at Copilot
+#   repoint  alias.cm = git ai
+#   absent   remove alias.cm
+git_ai_cm_alias: keep

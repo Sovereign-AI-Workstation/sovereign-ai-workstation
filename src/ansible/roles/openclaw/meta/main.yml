@@ -1,0 +1,13 @@
+---
+galaxy_info:
+  author: Valdemar Lemche
+  license: "proprietary"
+  role_name: openclaw
+  description: >-
+    Upstream OpenClaw (pinned Node + lockfile) as a local-only, read-mostly vault
+    clerk: loopback gateway, kernel-level egress fence, read/write/edit tools only,
+    read-only vault, outbox outside the vault. ADR-0001.
+  min_ansible_version: "2.16"
+# No role dependency on ollama: the unit Wants= ollama.service, and the verify
+# step's agent turn is the evidence that the model is reachable.
+dependencies: []

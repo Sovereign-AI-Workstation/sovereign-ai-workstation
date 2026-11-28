@@ -1,0 +1,31 @@
+---
+# roles/gdrive — run as admin_user with become=true (ansible.cfg); the per-user
+# tasks drop privilege with become: false. Status: UNTESTED on quantum.
+- name: Preflight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [gdrive, gdrive-preflight]
+
+- name: Pinned rclone (upstream release)
+  ansible.builtin.import_tasks: rclone.yml
+  when: gdrive_state == 'present'
+  tags: [gdrive, gdrive-rclone]
+
+- name: Bind mount /srv/sync/GoogleDrive at ~/GoogleDrive (fstab)
+  ansible.builtin.import_tasks: bind.yml
+  when: gdrive_state == 'present'
+  tags: [gdrive, gdrive-bind]
+
+- name: Bisync script and user timer
+  ansible.builtin.import_tasks: user.yml
+  when: gdrive_state == 'present'
+  tags: [gdrive, gdrive-user]
+
+- name: Verify
+  ansible.builtin.import_tasks: verify.yml
+  when: gdrive_state == 'present'
+  tags: [gdrive, gdrive-verify]
+
+- name: Remove
+  ansible.builtin.import_tasks: absent.yml
+  when: gdrive_state == 'absent'
+  tags: [gdrive, gdrive-absent]

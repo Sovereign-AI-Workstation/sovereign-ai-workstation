@@ -1,0 +1,11 @@
+---
+- name: Refresh the apt lists
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install the build and runtime dependencies
+  ansible.builtin.apt:
+    name: "{{ howdy_build_deps }}"
+    state: present
+    install_recommends: false

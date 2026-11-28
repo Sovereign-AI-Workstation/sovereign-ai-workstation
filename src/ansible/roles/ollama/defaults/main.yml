@@ -1,0 +1,134 @@
+---
+ollama_version_expected: "0.34.0"
+
+# Upstream ships zstd tarballs (docs.ollama.com/linux, checked 2026-10-04);
+# the .tgz names this role used are gone. Pinned to the release the env vars
+# below were verified against, instead of whatever "latest" is on the day.
+# The live host was installed with ollama.com/download (install.sh), which
+# unpacks the same two archives into /usr/local.
+ollama_release_base: "https://github.com/ollama/ollama/releases/download/v{{ ollama_version_expected }}"
+ollama_archives:
+  - ollama-linux-amd64.tar.zst
+  - ollama-linux-amd64-rocm.tar.zst
+
+# Enforce since 2026-10-04 (decided by the operator, with the complain-mode
+# log known to be incomplete). The play proves the profile with a smoke test
+# after every profile or unit change and FAILS — staying enforced — if
+# Ollama cannot load a model and generate on the GPU. true is an escape
+# hatch for diagnosis only; setting it is a guarded change.
+ollama_apparmor_complain: false
+
+# Smoke test run under the enforced profile. The model must already be in
+# the store; the test never pulls.
+# Follows the inventory's default_chat_model; the fallback keeps the role usable alone.
+ollama_smoke_model: "{{ default_chat_model | default('qwen3.8:27b') }}"
+# Pulled through the daemon before the smoke test if absent from the store
+# (the daemon is the only registry client; the smoke test itself never pulls).
+ollama_pull_models: ["{{ ollama_smoke_model }}"]
+ollama_pull_timeout: 3600
+ollama_smoke_timeout: 300          # first load of a 27B from ntfs3 is slow
+
+# Named profile, attached by the unit (AppArmorProfile=), not by binary path.
+# The path-attached usr.local.bin.ollama profile it replaces also confined the
+# `ollama` CLI run by the admin user (fsuid 1000 in the 2026-10-04 log), which
+# is a client and has no business under the daemon's policy.
+ollama_apparmor_profile: ollama
+ollama_apparmor_legacy_profiles: [/etc/apparmor.d/usr.local.bin.ollama]
+
+# D2. false keeps User=root, the live state. true switches to the ollama
+# account, which REQUIRES storage_identity to have applied gid={{ quantum_gid }}
+# to /srv/projects AND the AppArmor profile below to permit the ROCm runners.
+# All three land together or the daemon starts confined with no GPU and no
+# writable store.
+ollama_run_unprivileged: false
+
+# Verified against ollama/envconfig/config.go and docs.ollama.com/faq
+# 2026-09-27. Re-check after any Ollama upgrade; these have been renamed before.
+ollama_env:
+  OLLAMA_HOST: "127.0.0.1:{{ ports.ollama }}"        # OLLAMA_PORT is not read by Ollama
+  OLLAMA_MODELS: "{{ ollama_models_dir }}"
+  OLLAMA_FLASH_ATTENTION: "1"                        # KV quantization is inert without it
+  OLLAMA_KV_CACHE_TYPE: "q8_0"                       # default f16; the 32B does not fit at f16
+  # 3: the chat model plus the apps' embedding and autocomplete models, so an
+  # embedding call or a Continue keystroke does not evict the chat model (2026-10-05:
+  # 3.07 GiB free with the previous default gemma4:26b at 32k resident; re-measure with qwen3.8:27b). Earlier "two resident models
+  # spill" note: the smoke test now proves all three stay fully on the GPU.
+  OLLAMA_MAX_LOADED_MODELS: "{{ '2' if ollama_cpu_enabled | default(false) | bool else '3' }}"
+  # 2026-10-16: -1 server-wide. Ollama resets a model's expiry on EVERY request
+  # that omits keep_alive, so the preload's -1 lasted only until the first app
+  # call, then the 27B unloaded 5 min after its last use (measured: preload
+  # logged keep_alive=-1, later `ollama ps` was empty). -1 here pins every
+  # model until it is evicted for space, which MAX_LOADED_MODELS still bounds.
+  OLLAMA_KEEP_ALIVE: "-1"
+  # OLLAMA_NUM_PARALLEL is omitted: envconfig's default is already 1.
+
+# Derived models. Context is baked because the gateway reaches Ollama over /v1,
+# which cannot set num_ctx per request. Budget against gpu_vram_usable_gib.
+ollama_models:
+  - name: qwen25-coder-7b-q4km-32k
+    gguf: "{{ ollama_models_dir }}/lmstudio-community/Qwen2.5-Coder-7B-Instruct-GGUF/Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf"
+    num_ctx: 32768
+  - name: llama31-8b-q4km-32k
+    gguf: "{{ ollama_models_dir }}/lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf"
+    num_ctx: 32768
+  - name: r1-qwen-14b-q4km-32k
+    gguf: "{{ ollama_models_dir }}/lmstudio-community/DeepSeek-R1-Distill-Qwen-14B-GGUF/DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf"
+    num_ctx: 32768
+    params: {temperature: 0.6, top_p: 0.95}   # DeepSeek's guidance for the distills; no SYSTEM prompt
+  - name: qwen25-14b-q4km-64k
+    gguf: "{{ ollama_models_dir }}/lmstudio-community/Qwen2.5-14B-Instruct-1M-GGUF/Qwen2.5-14B-Instruct-1M-Q4_K_M.gguf"
+    num_ctx: 65536                             # "1M" is unreachable: ~183 GiB of KV at f16
+  - name: r1-qwen-32b-q4km-8k
+    gguf: "{{ ollama_models_dir }}/lmstudio-community/DeepSeek-R1-Distill-Qwen-32B-GGUF/DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf"
+    num_ctx: 8192                              # 18.49 GiB weights; needs q8_0 KV. v16 is right, the Review is not.
+    params: {temperature: 0.6, top_p: 0.95}
+
+# Derivatives of registry tags already in ollama_pull_models (2026-10-15):
+# {name, from, num_ctx}. Built with POST /api/create {from, parameters}, so no
+# Modelfile and no blob copy. The inventory fills this from ollama_catalogue.
+ollama_derived_models: []
+# Catalogue check (`make verify-models`): which entries it loads, and the
+# gateway it sends a test image through. Empty catalogue = nothing to check.
+ollama_catalogue: []
+ollama_verify_gateway_url: "http://127.0.0.1:{{ ports.gateway | default(8080) }}/v1"
+ollama_verify_timeout: 600
+# amdgpu's VRAM-in-use counter (bytes). The check reads it when /api/ps is not
+# plausible (models with a draft, gemma4). A glob: the first readable match wins.
+ollama_verify_vram_glob: /sys/class/drm/card*/device/mem_info_vram_used
+
+# Never a name matching CLOUD_MODEL_PREFIXES. Model naming is a security
+# control: a local model called claude-* would be tokenized and sent out.
+ollama_forbidden_name_prefixes: ["claude-"]
+# Models that must fit beside ollama_smoke_model (the apps' embedding and
+# autocomplete models). The smoke test loads each one that is present and
+# asserts every resident model stays fully in VRAM.
+ollama_coresident_models: []
+
+# --- /etc/default/ollama (added 2026-10-10) ---------------------------------
+# The unit reads its environment from this file. It is rendered from
+# ollama_env above on FIRST deploy only (force: false); after that the host
+# file is the operator's. tasks/service.yml asserts the port and model store
+# in it still match ports.ollama and ollama_models_dir.
+ollama_defaults_file: /etc/default/ollama
+
+# Model loaded after the daemon starts. "" = none (the pre-2026-10-10
+# behaviour). Must already be in the store; the preload never pulls.
+# Default since 2026-10-10: the inventory's default_chat_model, resident after
+# every daemon start. Pinned (-1) it holds ~17+ GiB of the 20.6 GiB usable VRAM:
+# ComfyUI and LM Studio compete for the rest. Use a duration (e.g. "2h") to
+# let it unload when idle.
+ollama_preload_model: "{{ default_chat_model | default('') }}"
+ollama_preload_num_ctx: "{{ default_chat_context | default('') }}"   # "" = model's own / server default
+ollama_context_length: "{{ default_chat_context | default('') }}"    # OLLAMA_CONTEXT_LENGTH; "" = leave unset
+ollama_preload_keep_alive: "-1"     # -1 = until evicted for space, or e.g. 24h
+ollama_preload_timeout: 600
+
+# --- Page-cache warm set (Phase 3, 2026-10-16) -------------------------------
+# Models whose GGUF blobs are read into the page cache once after boot, at idle
+# I/O priority, so the FIRST switch to them loads from RAM, not ntfs3.
+# Measured 2026-10-16 (qwen3.8:27b, 32k): cold 11.8 s, warm 4.1 s. Nothing is
+# pinned (no mlock): the kernel reclaims the cache when anything needs RAM.
+# The preloaded chat model needs no entry — its own load warms it.
+ollama_warm_models: []
+# Refuse to warm more than this (GiB of blobs). 125 GiB RAM, ~105 available.
+ollama_warm_budget_gib: 40

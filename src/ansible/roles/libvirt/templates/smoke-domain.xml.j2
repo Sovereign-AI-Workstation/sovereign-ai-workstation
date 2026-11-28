@@ -1,0 +1,43 @@
+<!-- roles/libvirt smoke test: transient, destroyed by the role. Exercises
+     KVM, OVMF Secure Boot with enrolled keys (Windows 11), swtpm TPM 2.0,
+     a qcow2 volume in the default pool on vm (DAC relabel + virt-aa-helper
+     on /srv), and optionally a passt NIC. No OS: it sits in the firmware. -->
+<domain type='kvm'>
+  <name>{{ libvirt_smoke_name }}</name>
+  <uuid>{{ libvirt_smoke_uuid }}</uuid>
+  <memory unit='MiB'>256</memory>
+  <vcpu>1</vcpu>
+  <os firmware='efi'>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='secure-boot'/>
+      <feature enabled='yes' name='enrolled-keys'/>
+    </firmware>
+  </os>
+  <features>
+    <acpi/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough'/>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>destroy</on_reboot>
+  <on_crash>destroy</on_crash>
+  <devices>
+    <disk type='volume' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source pool='default' volume='{{ libvirt_smoke_name }}.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+{% if libvirt_smoke_passt | bool %}
+    <interface type='user'>
+      <backend type='passt'/>
+      <model type='virtio'/>
+    </interface>
+{% endif %}
+    <console type='pty'/>
+    <graphics type='none'/>
+  </devices>
+</domain>

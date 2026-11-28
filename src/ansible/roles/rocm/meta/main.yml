@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: Valdemar Lemche
+  license: "proprietary"
+  role_name: rocm
+  description: >-
+    ROCm per AMD's quick-start, with enforce-mode AppArmor profiles for every
+    binary it ships, proven by smoke tests that run under those profiles.
+  min_ansible_version: "2.16"
+dependencies:
+  - role: apparmor_gpu

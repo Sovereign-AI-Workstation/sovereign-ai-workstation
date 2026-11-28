@@ -1,0 +1,44 @@
+---
+- name: Apply pending configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Tetragon is active
+  ansible.builtin.command:
+    argv: [systemctl, is-active, tetragon]
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Every managed policy is loaded and enabled
+  ansible.builtin.command:
+    argv: [/usr/local/bin/tetra, tracingpolicy, list]
+  register: tetragon_tp_list
+  changed_when: false
+  check_mode: false
+  # Wait until every policy has left the `loading` state as well: the Sigkill
+  # policy took ~4 s longer than the observe-only ones (2026-10-05), and the
+  # assert below then saw it mid-load.
+  retries: 20
+  delay: 3
+  until: >-
+    tetragon_tp_list.rc == 0 and
+    (tetragon_policies | select('in', tetragon_tp_list.stdout) | list | length) == (tetragon_policies | length) and
+    (tetragon_tp_list.stdout_lines | select('search', 'sovereign-') | select('search', '\\bloading\\b') | list | length) == 0
+  when: not ansible_check_mode
+
+- name: Assert no policy is in an error state
+  ansible.builtin.assert:
+    that: tetragon_tp_list.stdout_lines | select('search', 'sovereign-') | reject('search', '(?i)enabled') | list | length == 0
+    fail_msg: |
+      A sovereign-* policy is loaded but not enabled — usually a kprobe the
+      kernel ({{ ansible_kernel }}) does not expose, or lockdown refusing it:
+      {{ tetragon_tp_list.stdout }}
+      journalctl -u tetragon -b | grep -i -E 'error|fail' has the reason.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Events are being exported
+  ansible.builtin.wait_for:
+    path: "{{ tetragon_options['export-filename'] }}"
+    search_regex: process_exec
+    timeout: 30
+  when: not ansible_check_mode

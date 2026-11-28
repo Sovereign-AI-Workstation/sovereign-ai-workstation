@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Google Drive two-way sync every {{ gdrive_interval }}
+
+[Timer]
+OnBootSec=5min
+# Measured from the end of the last run, so a long first resync never overlaps.
+OnUnitInactiveSec={{ gdrive_interval }}
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

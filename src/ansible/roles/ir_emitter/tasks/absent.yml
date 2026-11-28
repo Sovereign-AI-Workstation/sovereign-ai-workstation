@@ -1,0 +1,11 @@
+---
+# The user's ~/.config/linux-enable-ir-emitter.toml is left alone: it is the
+# result of an interactive, firmware-risky search and costs nothing to keep.
+- name: Remove the binary, the published configuration and the cache
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ ir_emitter_bin }}"
+    - "{{ ir_emitter_system_config }}"
+    - "{{ ir_emitter_cache_dir }}"

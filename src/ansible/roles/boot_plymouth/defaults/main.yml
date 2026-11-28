@@ -1,0 +1,14 @@
+---
+sovereign_boot_theme: sovereign-boot
+sovereign_boot_grub_background: true   # theme/background-wide.png behind the GRUB menu
+sovereign_boot_quiet: true             # add sovereign_boot_quiet_tokens to GRUB_CMDLINE_LINUX_DEFAULT (never removes any)
+sovereign_boot_resolution: ""          # "" = preferred mode of the first connected DRM connector
+sovereign_boot_quiet_tokens: [quiet, splash, loglevel=3, vt.global_cursor_default=0]
+sovereign_boot_src: "{{ (role_path ~ '/../../..') | realpath }}/plymouth/theme"
+sovereign_boot_state_dir: /var/lib/sovereign-plymouth
+sovereign_boot_theme_dir: "/usr/share/plymouth/themes/{{ sovereign_boot_theme }}"
+sovereign_boot_theme_file: "{{ sovereign_boot_theme_dir }}/{{ sovereign_boot_theme }}.plymouth"
+sovereign_boot_grub_file: /etc/default/grub
+sovereign_boot_plymouthd_conf: /etc/plymouth/plymouthd.conf
+sovereign_boot_unset: "__UNSET__"      # same marker as ../plymouth/lib/common.sh
+

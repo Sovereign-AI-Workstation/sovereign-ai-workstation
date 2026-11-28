@@ -1,0 +1,16 @@
+Documentation licence
+
+Copyright (c) 2026 Valdemar Lemche
+
+The documentation, diagrams, and images in this repository (everything outside
+src/) are licensed under the Creative Commons Attribution 4.0 International
+licence (CC BY 4.0).
+
+You may share and adapt the material for any purpose, including commercially,
+as long as you give appropriate credit, link to the licence, and indicate if
+changes were made.
+
+Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+Summary:         https://creativecommons.org/licenses/by/4.0/
+
+The code in src/ is licensed under the MIT License; see LICENSE.

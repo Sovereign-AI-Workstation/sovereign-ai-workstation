@@ -1,0 +1,62 @@
+---
+# The python3 main.py service never ran (there is no such program upstream),
+# but the old role may have installed its unit, profile and state directory.
+- name: Check for the legacy unit
+  ansible.builtin.stat:
+    path: "{{ openclaw_legacy_unit }}"
+  register: openclaw_legacy_unit_stat
+
+- name: Stop and disable the legacy unit
+  ansible.builtin.systemd_service:
+    name: openclaw.service
+    state: stopped
+    enabled: false
+  when: openclaw_legacy_unit_stat.stat.exists
+  failed_when: false        # a unit that never started is the expected state
+
+- name: Remove the legacy unit
+  ansible.builtin.file:
+    path: "{{ openclaw_legacy_unit }}"
+    state: absent
+  notify: Reload systemd
+
+- name: Check for the legacy python3 AppArmor profile
+  ansible.builtin.stat:
+    path: /etc/apparmor.d/usr.bin.python3.openclaw
+  register: openclaw_legacy_profile
+
+- name: Unload the legacy python3 AppArmor profile
+  ansible.builtin.command:
+    argv: [apparmor_parser, -R, /etc/apparmor.d/usr.bin.python3.openclaw]
+  register: openclaw_legacy_unload
+  changed_when: openclaw_legacy_unload.rc == 0
+  failed_when: false
+  when: openclaw_legacy_profile.stat.exists
+
+- name: Remove the legacy python3 AppArmor profile file
+  ansible.builtin.file:
+    path: /etc/apparmor.d/usr.bin.python3.openclaw
+    state: absent
+
+# Deleting data and secrets waits for a go-ahead; these are reported only.
+- name: Check for legacy state and the GitHub token
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop: ["{{ openclaw_legacy_state_dir }}", "{{ openclaw_legacy_github_token }}", "{{ openclaw_legacy_credential_file }}"]
+  register: openclaw_legacy_leftovers
+
+- name: Remove the GitHub token (D1 closed by removal; opt-in)
+  ansible.builtin.file:
+    path: "{{ openclaw_legacy_github_token }}"
+    state: absent
+  when: openclaw_remove_github_token | bool
+
+- name: Report legacy leftovers
+  ansible.builtin.debug:
+    msg: >-
+      Left in place: {{ openclaw_legacy_leftovers.results | selectattr('stat.exists')
+      | map(attribute='item') | reject('equalto', openclaw_legacy_github_token if openclaw_remove_github_token | bool else '')
+      | list | join(', ') }}. Nothing reads them any more (ADR-0001 A9). Set
+      openclaw_remove_github_token: true to delete the token; remove
+      {{ openclaw_legacy_state_dir }} by hand once you have checked it is empty.
+  when: openclaw_legacy_leftovers.results | selectattr('stat.exists') | list | length > 0

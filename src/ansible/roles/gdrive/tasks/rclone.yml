@@ -1,0 +1,67 @@
+---
+# Pinned upstream rclone, sha256-checked, root-owned. The distro package is
+# left alone (nothing here uses /usr/bin/rclone) but reported.
+
+- name: Install unzip for the release archive
+  ansible.builtin.apt:
+    name: unzip
+    state: present
+
+- name: Create the download cache and install root
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop: ["{{ rclone_cache }}", "{{ rclone_root }}"]
+  register: gdrive_rclone_dirs
+
+- name: Download the pinned rclone release
+  ansible.builtin.get_url:
+    url: "{{ rclone_url }}"
+    dest: "{{ rclone_cache }}/rclone-v{{ rclone_version }}-linux-amd64.zip"
+    checksum: "sha256:{{ rclone_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: not (ansible_check_mode and gdrive_rclone_dirs is changed)
+
+- name: Unpack it
+  ansible.builtin.unarchive:
+    src: "{{ rclone_cache }}/rclone-v{{ rclone_version }}-linux-amd64.zip"
+    dest: "{{ rclone_root }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "{{ rclone_bin }}"
+  when: not (ansible_check_mode and gdrive_rclone_dirs is changed)
+
+- name: Make the binary root-owned and not writable by anyone else
+  # Runs as operator from the timer; operator must not be able to replace it.
+  ansible.builtin.file:
+    path: "{{ rclone_bin }}"
+    owner: root
+    group: root
+    mode: "0755"
+  when: not ansible_check_mode or gdrive_rclone_dirs is not changed
+
+- name: Put the pinned rclone on PATH
+  ansible.builtin.file:
+    src: "{{ rclone_bin }}"
+    dest: "{{ rclone_link }}"
+    state: link
+    force: true   # the target does not exist yet in a dry run
+
+- name: Read installed packages
+  ansible.builtin.package_facts:
+    manager: apt
+
+- name: Report the distro rclone if present
+  ansible.builtin.debug:
+    msg: >-
+      The archive rclone {{ ansible_facts.packages['rclone'][0].version }} is
+      installed at /usr/bin/rclone. Nothing in this role uses it and
+      {{ rclone_link }} shadows it on PATH. Remove it with `sudo apt purge rclone`
+      if nothing else needs it.
+  when: "'rclone' in ansible_facts.packages"

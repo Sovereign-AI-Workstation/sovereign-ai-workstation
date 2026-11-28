@@ -1,0 +1,42 @@
+---
+- name: Assert the pins (bin/hermes-pin sets them)
+  ansible.builtin.assert:
+    that:
+      - hermes_commit is match('^[0-9a-f]{40}$')
+      - hermes_uv_version is match('^[0-9]+\.[0-9]+\.[0-9]+$')
+      - hermes_uv_sha256 is match('^[0-9a-f]{64}$')
+      - hermes_repo is match('^https://github\.com/')
+    fail_msg: "Hermes pins missing in host_vars. Run `make hermes` (it runs bin/hermes-pin first)."
+    quiet: true
+
+- name: Assert the main model leaves only through the gateway, tokenized
+  ansible.builtin.assert:
+    that:
+      - hermes_model is match('^claude-')
+      - hermes_model_context | int >= 64000
+      - hermes_gateway_url is match('^http://127\.0\.0\.1:' ~ ports.gateway ~ '/v1$')
+      - hermes_aux_text_model is not match('^claude-')
+      - hermes_aux_vision_model is not match('^claude-')
+    fail_msg: >-
+      hermes_model must be a claude-* name (gateway cloud route), context >= 64K, the URL the
+      gateway's loopback /v1, and the auxiliary models local (vision is refused on the cloud route, D9).
+    quiet: true
+
+- name: Assert the auxiliary models are in the catalogue
+  ansible.builtin.assert:
+    that: item in (ollama_catalogue | map(attribute='name') | list)
+    fail_msg: "{{ item }} is not in ollama_catalogue"
+    quiet: true
+  loop: ["{{ hermes_aux_text_model }}", "{{ hermes_aux_vision_model }}"]
+
+- name: Check the workspace filesystem is the datalake ext4 volume
+  ansible.builtin.command: {argv: [findmnt, -n, -o, FSTYPE, --target, "{{ hermes_workspace_root | dirname }}"]}
+  register: hermes_fs
+  changed_when: false
+  check_mode: false
+
+- name: Assert it is ext4, not the root disk's empty mountpoint
+  ansible.builtin.assert:
+    that: hermes_fs.stdout | trim == 'ext4'
+    fail_msg: "{{ hermes_workspace_root | dirname }} is {{ hermes_fs.stdout | trim | default('not mounted') }}, expected ext4"
+    quiet: true

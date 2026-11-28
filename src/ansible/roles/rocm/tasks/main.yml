@@ -1,0 +1,16 @@
+---
+- name: Pre-flight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [rocm-preflight]
+- name: Clean out previous installations
+  ansible.builtin.import_tasks: clean.yml
+  tags: [rocm-clean]
+- name: Install with amdgpu-install
+  ansible.builtin.import_tasks: install.yml
+  tags: [rocm-install]
+- name: AppArmor profiles for every ROCm binary
+  ansible.builtin.import_tasks: apparmor.yml
+  tags: [rocm-apparmor]
+- name: Smoke test under the enforced profiles
+  ansible.builtin.import_tasks: smoke.yml
+  tags: [always, rocm-verify]

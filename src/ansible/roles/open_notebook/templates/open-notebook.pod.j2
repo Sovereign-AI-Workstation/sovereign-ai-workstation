@@ -1,0 +1,17 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Open Notebook pod (rootless)
+Wants=network-online.target
+
+[Pod]
+PodName=open-notebook
+# Only the web UI is published. The API (:5055) and SurrealDB (:8000) listen
+# on the pod's own 127.0.0.1, out of reach of the host and of Kroki's :8000.
+# -T forwards the pod's 127.0.0.1:<port> to the host's: the gateway, Ollama
+# and, with speech_enabled, the local speech service (roles/speech).
+Network=pasta:-T,{{ ports.gateway }},-T,{{ ports.ollama }}{{ (',-T,' ~ ports.ollama_cpu) if ollama_cpu_enabled | default(false) | bool else '' }}{{ (',-T,' ~ ports.speech) if speech_enabled | default(false) | bool else '' }}
+
+PublishPort=127.0.0.1:{{ ports.open_notebook }}:8502
+
+[Install]
+WantedBy=default.target

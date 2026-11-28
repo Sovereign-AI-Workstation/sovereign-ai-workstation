@@ -1,0 +1,16 @@
+---
+# Local speech (STT + TTS) for the apps: Speaches as a rootless Quadlet for
+# admin_user, CPU only, 127.0.0.1:{{ ports.speech }}, Internal=true network after
+# a one-time warm-up (model download from Hugging Face). Closes MOD-1.
+# Consumers: Open Notebook (roles/open_notebook, when speech_enabled).
+# Step `speech` in `make`, guarded (the warm-up opens egress once):
+#
+#   make plan-speech    dry run
+#   make speech         shows the diff and asks
+#
+# No Caddy site block and no hostname: no auth, loopback only (invariant 5
+# applies, as for Ollama and ComfyUI). Status: UNTESTED on quantum.
+- name: Local speech service
+  hosts: quantum
+  roles:
+    - {role: speech, tags: [speech], when: speech_enabled | default(false) | bool}

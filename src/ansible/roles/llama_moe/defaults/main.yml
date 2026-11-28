@@ -1,0 +1,61 @@
+---
+# A MoE chat model served with every expert in system RAM (Phase 5,
+# 2026-10-16), resident beside the GPU instance's chat model.
+# Status: UNTESTED on quantum.
+#
+# Measured 2026-10-16 (Review/benchmarks/2026-10-16-0922-moe-offload-gemma4-26b.md):
+# gemma4:26b at 8k, KV q8_0, FA on, 12 threads, --n-cpu-moe 30 (all layers):
+# 3.49 GiB VRAM, 16.7 GiB RSS, decode 22.1 tok/s, prefill 790 tok/s.
+# Free VRAM beside qwen3.8:27b at 32k: ~5.3 GiB.
+#
+# Engine: Ollama's own bundled llama-server and ROCm 7.2.1 runtime, because
+# Ollama 0.34 exposes no expert placement and the distro llama.cpp is CPU-only.
+# COUPLING: an Ollama upgrade replaces this binary and its backends. The role
+# asserts they exist; re-run `make llama-moe` after every Ollama upgrade.
+#
+# Not behind the gateway: the gateway's local route is Ollama only. Clients
+# reach it directly on loopback (no auth, invariant 5, like LM Studio).
+
+llama_moe_state: present            # absent = stop, disable, remove
+
+llama_moe_unit: llama-moe
+llama_moe_apparmor_profile: llama-moe
+# Complain first (new profile, nothing observed yet), as for OpenClaw. Switch
+# to false after a run whose verify step reports no DENIED lines.
+llama_moe_apparmor_complain: true
+
+# Source model, resolved to its GGUF blob through the store's manifest.
+llama_moe_model: gemma4:26b
+# The name clients see. Never in the claude-* namespace.
+llama_moe_alias: gemma4-26b-moe-ram
+llama_moe_ctx: 8192                 # as measured (3.49 GiB). 16k needs headroom the 27B leaves no room for
+llama_moe_kv_type: q8_0
+llama_moe_threads: 12               # as benchmarked; CPUWeight below yields to others
+# "" = every layer's experts in RAM (block_count read from the model).
+llama_moe_n_cpu_moe: ""
+# Chat template. "" = --jinja with the template inside the GGUF. Ollama keeps
+# templates in a separate layer, so the GGUF may not carry one; the verify step
+# fails if the reply leaks template tokens. Then set e.g. "gemma" (llama.cpp
+# built-in name) and re-run.
+llama_moe_chat_template: ""
+
+# Budget (revised 2026-10-16). With the default chat model text-only
+# (qwen38-27b-text-32k, no vision projector) about 4.1 GiB is free beside it;
+# gemma4 with every expert in RAM measured 3.49 GiB at 8k.
+# Fail the deploy if the server holds more VRAM than this once loaded.
+llama_moe_vram_max_gib: 3.9
+# Refuse to start unless this much VRAM is free beforehand.
+llama_moe_vram_needed_gib: 3.8
+llama_moe_memory_max: 28G
+llama_moe_cpu_weight: 50
+# HIP hardware queues this process may create. Measured 2026-10-16
+# (src/benchmarks/llama-moe-idle-test.sh): with a second ROCm process holding
+# queues beside Ollama's runner, the GPU never idles: 100 % busy, ~190 W while
+# both are idle (vs ~90 W). Alone on the GPU, or with GPU_MAX_HW_QUEUES=1,
+# it idles normally (10 %, 92 W). "" = runtime default.
+llama_moe_hw_queues: 1
+llama_moe_state_dir: /var/lib/llama-moe
+llama_moe_verify_timeout: 600
+
+llama_moe_ollama_lib: /usr/local/lib/ollama
+llama_moe_backend_dir: "{{ llama_moe_ollama_lib }}/rocm_v7_2"

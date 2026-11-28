@@ -1,0 +1,97 @@
+# {{ ansible_managed }}
+# Rendered by roles/openclaw to /etc/apparmor.d/{{ openclaw_apparmor_profile }}.
+#
+# Named profile for the OpenClaw gateway (Node) and its worker processes,
+# attached by AppArmorProfile= in {{ openclaw_service }}.service. It replaces the
+# profile written for the python3 main.py service that never existed upstream.
+#
+# Complain mode by default (ADR-0001 A12): Node, V8, SQLite and the gateway's
+# worker processes have not been observed on this host. Enforce after a clean
+# capture: openclaw_apparmor_complain: false.
+# Rules are tagged [obs] (seen in the 2026-10-14 sandbox run, without AppArmor)
+# or [inf] (inferred). Network destinations are not this profile's job: the
+# unit's IPAddressDeny= and Tetragon do that (A3).
+abi <abi/4.0>,
+include <tunables/global>
+
+# attach_disconnected: the unit runs in its own mount namespace (PrivateTmp,
+# PrivateDevices, BindReadOnlyPaths), so paths such as /dev/null resolve as
+# "disconnected". [obs] 2026-10-15 on quantum: getattr dev/null and dev/pts/3
+# denied with "Failed name lookup - disconnected path", then Node aborted.
+profile {{ openclaw_apparmor_profile }} flags=(attach_disconnected{{ ',complain' if openclaw_apparmor_complain | bool else '' }}) {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+  include <abstractions/openssl>
+  include <abstractions/ssl_certs>
+
+  # --- Never: credentials and other services' secrets ------------------------
+  deny /etc/credstore/** rwklx,
+  deny /etc/step-ca/** rwklx,
+  deny /var/lib/llm-hasher/** rwklx,
+  deny /var/backups/** rwklx,
+  deny /root/** rwklx,
+  deny /home/** rwklx,
+  deny @{HOME}/.ssh/** rwklx,
+  deny @{HOME}/.gnupg/** rwklx,
+
+  # --- Runtime: pinned Node and the OpenClaw tree -----------------------------
+  {{ openclaw_prefix }}/ r,
+  {{ openclaw_prefix }}/** mr,
+  # [obs] the gateway re-executes Node for its spawn broker and SQLite workers.
+  {{ openclaw_prefix }}/node-v*/bin/node mrix,
+  # [inf] helper shells some Node modules use. exec is denied as a tool (A6).
+  /{usr/,}bin/sh ix,
+  /{usr/,}bin/dash ix,
+
+  # --- Configuration and the token (read only) --------------------------------
+  {{ openclaw_config_dir }}/ r,
+  {{ openclaw_config_dir }}/** r,
+
+  # --- State and workspace --------------------------------------------------------
+  {{ openclaw_home }}/ r,
+  owner {{ openclaw_state_dir }}/ rw,
+  owner {{ openclaw_state_dir }}/** rwkl,
+  {{ openclaw_workspace }}/ r,
+  owner {{ openclaw_workspace }}/** rwkl,
+  {{ openclaw_workspace }}/AGENTS.md r,
+  deny {{ openclaw_workspace }}/AGENTS.md wl,
+  # The vault, as bind-mounted read-only by the unit (A7). AppArmor matches the
+  # path inside the unit's mount namespace.
+  {{ openclaw_vault_mount }}/ r,
+  {{ openclaw_vault_mount }}/** r,
+  deny {{ openclaw_vault_mount }}/** wl,
+  # Caches some modules put under HOME.
+  owner {{ openclaw_home }}/.cache/{,**} rwk,
+
+  # --- Scratch (PrivateTmp) -------------------------------------------------------
+  owner /tmp/** rwk,
+  /tmp/ r,
+  owner /dev/shm/** rwk,
+
+  # --- System information Node reads -----------------------------------------------
+  @{PROC}/ r,
+  @{PROC}/@{pid}/{stat,status,statm,cmdline,limits,mountinfo,mounts,cgroup,maps,fd/,task/,task/**} r,
+  @{PROC}/sys/kernel/{osrelease,hostname,random/uuid} r,
+  @{PROC}/sys/vm/overcommit_memory r,
+  @{PROC}/{meminfo,cpuinfo,stat,loadavg,uptime,version} r,
+  /sys/devices/system/cpu/{,**} r,
+  /sys/fs/cgroup/{,**} r,
+  /dev/null rw,
+  /dev/urandom r,
+  /dev/tty rw,
+  /dev/pts/* rw,                                 # [obs] stdio under openclaw-ctl --pty
+  @{PROC}/version_signature r,                   # [obs] Node reads it at start
+
+  # --- Signals: Node raises SIGABRT on itself and signals its own workers ------
+  # [obs] signal=abrt to peer "openclaw//&unconfined" was denied, which turned a
+  # clean abort into a SIGSEGV core. Same uid only (no capabilities in the unit).
+  signal (send, receive),
+
+  # --- Network: loopback only, enforced outside this profile (A3) ---------------
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+  network netlink raw,
+  network unix,
+}

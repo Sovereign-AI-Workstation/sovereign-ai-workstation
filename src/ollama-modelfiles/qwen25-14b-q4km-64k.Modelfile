@@ -1,0 +1,7 @@
+# qwen25-14b-q4km-64k
+# The source file is Qwen2.5-14B-Instruct-1M. The "1M" is dropped from the
+# name deliberately: 1M tokens of KV on this architecture is ~183 GiB at f16,
+# against 20.6 GiB of usable VRAM. 64k at q8_0 KV (~14.8 GiB resident) is the
+# honest ceiling, and the name should say what it serves.
+FROM /srv/projects/models/lmstudio-community/Qwen2.5-14B-Instruct-1M-GGUF/Qwen2.5-14B-Instruct-1M-Q4_K_M.gguf
+PARAMETER num_ctx 65536

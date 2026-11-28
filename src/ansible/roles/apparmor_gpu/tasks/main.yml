@@ -1,0 +1,12 @@
+---
+- name: Deploy the GPU AppArmor abstraction
+  # An abstraction cannot be parsed on its own; it is validated by the
+  # profiles that include it, which every including role deploys with
+  # `validate: apparmor_parser -Q -K`.
+  ansible.builtin.template:
+    src: sovereign-gpu.j2
+    dest: "/etc/apparmor.d/abstractions/{{ apparmor_gpu_abstraction }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: apparmor_gpu_abstraction_file

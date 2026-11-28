@@ -1,0 +1,15 @@
+---
+# The perimeter: step-ca, then Caddy, both rootless Podman Quadlets bound to
+# loopback (decision 2026-10-04, replacing the bare-metal design). GUARDED:
+# the first run creates the CA root key (pki_allow_init), and a changed Caddy
+# Quadlet restarts the perimeter. A changed Caddyfile only reloads.
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/perimeter.yml
+#   ansible-playbook playbooks/perimeter.yml -e pki_allow_init=true
+# Status: UNTESTED on quantum.
+- name: Perimeter
+  hosts: quantum
+  roles:
+    - {role: pki, tags: [pki, perimeter]}
+    - {role: caddy, tags: [caddy, perimeter]}

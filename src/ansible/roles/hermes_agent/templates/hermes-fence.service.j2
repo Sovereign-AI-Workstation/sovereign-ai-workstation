@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+[Unit]
+Description=nftables egress fence for the Hermes Agent user
+After=nftables.service network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/hermes/fence.nft
+# Last known GitHub ranges first (no network needed), then a fresh fetch.
+ExecStartPost=-/bin/sh -c 'test -s /var/lib/hermes-fence/github.nft && /usr/sbin/nft -f /var/lib/hermes-fence/github.nft'
+ExecStartPost=-/usr/local/sbin/hermes-fence-refresh
+ExecStop=/usr/sbin/nft delete table inet hermes_fence
+
+[Install]
+WantedBy=multi-user.target

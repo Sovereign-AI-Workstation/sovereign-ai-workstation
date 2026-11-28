@@ -1,0 +1,70 @@
+---
+- name: Configuration and launcher
+  when: not hermes_pending | bool
+  block:
+    - name: Hermes config (re-asserted on every run)
+      ansible.builtin.template:
+        src: config.yaml.j2
+        dest: "{{ hermes_home }}/config.yaml"
+        owner: "{{ hermes_user }}"
+        group: "{{ hermes_user }}"
+        mode: "0600"
+
+    - name: No secrets in Hermes' .env — the file exists and is empty
+      ansible.builtin.copy:
+        content: "# Intentionally empty. No provider keys: every model call goes to the loopback gateway.\n"
+        dest: "{{ hermes_home }}/.env"
+        owner: "{{ hermes_user }}"
+        group: "{{ hermes_user }}"
+        mode: "0600"
+
+    - name: Git config for the sandbox (credential helper reads the systemd credential)
+      ansible.builtin.template: {src: gitconfig.j2, dest: /etc/hermes/gitconfig, mode: "0644"}
+
+    - name: Launcher (root) and operator entry point
+      ansible.builtin.template: {src: "{{ item.src }}", dest: "{{ item.dest }}", mode: "0755", owner: root, group: root}
+      loop:
+        - {src: hermes-run.j2, dest: /usr/local/sbin/hermes-run}
+        - {src: hermes.j2, dest: /usr/local/bin/hermes}
+
+    - name: Sudoers rule for the operator (validated)
+      ansible.builtin.template:
+        src: sudoers.j2
+        dest: /etc/sudoers.d/hermes
+        mode: "0440"
+        validate: /usr/sbin/visudo -cf %s
+
+    - name: Credential directory is root-only
+      ansible.builtin.file: {path: "{{ hermes_token_file | dirname }}", state: directory, owner: root, group: root, mode: "0700"}
+
+    - name: Is the GitHub token present
+      ansible.builtin.stat: {path: "{{ hermes_token_file }}"}
+      register: hermes_token
+
+    - name: Token missing or rotation asked — will be asked for on apply
+      ansible.builtin.command: {argv: ["true"]}
+      check_mode: false
+      changed_when: true
+      when: not hermes_token.stat.exists or hermes_rotate_token | default(false) | bool
+
+    - name: GitHub token (fine-grained PAT; Enter skips = public clones only)
+      when: (not hermes_token.stat.exists or hermes_rotate_token | default(false) | bool) and not ansible_check_mode
+      block:
+        - name: Ask for it (input hidden, never logged)
+          ansible.builtin.pause:
+            prompt: >-
+              GitHub fine-grained token for Hermes: only the repos it may touch, Contents RW +
+              Pull requests RW, NO 'Models' or 'Copilot' permission. Input hidden; Enter skips
+            echo: false
+          register: hermes_token_in
+          no_log: true
+
+        - name: Store it (root 0600; handed to sessions by LoadCredential=)
+          ansible.builtin.copy:
+            content: "{{ hermes_token_in.user_input | trim }}"
+            dest: "{{ hermes_token_file }}"
+            owner: root
+            group: root
+            mode: "0600"
+          no_log: true
+          when: hermes_token_in.user_input | trim | length > 0

@@ -1,0 +1,10 @@
+---
+- name: What to do next
+  ansible.builtin.debug:
+    msg:
+      - "Pre-change copies: {{ bt_hid_backup_dir }}"
+      - "Verify read-only:  bash {{ bt_hid_src }}/check-bluetooth-hid.sh"
+      - "Then test the part that is still unproven: systemctl suspend, wake with the mouse, press a key."
+      - "If reconnect is still slow, re-run with -e bt_hid_resume_reload_module=true."
+      - "The lock screen remains unreliable by design — keep a wired keyboard for unlocking (Risk Register §13)."
+  tags: [always]

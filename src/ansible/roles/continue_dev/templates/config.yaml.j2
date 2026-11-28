@@ -1,0 +1,33 @@
+# {{ ansible_managed }}
+# Continue for VS Code. Fully inline (no `uses:` blocks), so nothing is fetched
+# from the Continue hub. Chat goes through the gateway (claude-* models would
+# leave the host tokenized); autocomplete and embeddings use Ollama directly,
+# because the gateway has no FIM or embeddings route.
+name: quantum
+version: 0.0.1
+schema: v1
+models:
+  - name: Gateway — {{ apps_chat_model }}
+    provider: openai
+    model: {{ apps_chat_model }}
+    apiBase: {{ apps_gateway_url }}
+    apiKey: gateway            # placeholder; the gateway holds the real key
+    contextLength: {{ apps_chat_context }}
+    roles: [chat, edit, apply, summarize]
+  - name: Ollama autocomplete — {{ apps_autocomplete_model }}
+    provider: ollama
+    model: {{ apps_autocomplete_model }}
+    apiBase: {{ apps_autocomplete_url | default(apps_ollama_url) }}
+    roles: [autocomplete]
+  - name: Ollama embeddings — {{ apps_embedding_model }}
+    provider: ollama
+    model: {{ apps_embedding_model }}
+    apiBase: {{ apps_embedding_url | default(apps_ollama_url) }}
+    roles: [embed]
+context:
+  - provider: code
+  - provider: diff
+  - provider: terminal
+  - provider: problems
+  - provider: file
+  - provider: currentFile

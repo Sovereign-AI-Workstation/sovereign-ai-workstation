@@ -1,0 +1,34 @@
+# {{ ansible_managed }}
+# Deployed from src/ansible/roles/webusb/. Target: {{ webusb_rules_path }}
+#
+# Why: Chrome's WebHID/WebUSB (Keychron Launcher, VIA, Pwnage's web
+# configurator) opens /dev/hidraw* and /dev/bus/usb/* as the desktop user.
+# TAG+="uaccess" makes systemd-logind grant an ACL to the user on the active
+# seat only, and revoke it on logout or VT switch. Service accounts (openclaw,
+# hermes, openlinkhub) do not get it.
+#
+# Ordering: uaccess must be tagged before 73-seat-late.rules applies the ACL,
+# hence 70-. The Corsair rules in 90-* run later and keep their group ownership.
+#
+# Risk (wide scope): with no vendor list, every process in the desktop session
+# gets raw usbfs access to every USB device: it can detach kernel drivers
+# (usb-storage, uvcvideo for the BRIO/Howdy, btusb on the BT500) and send
+# control transfers to hubs, including port power on the hub carrying the
+# Corsair iCUE LINK. Scope with webusb_vendors to close that.
+#
+# UNTESTED on quantum.
+{% if webusb_vendors | length == 0 %}
+
+# Open hidraw access to logged-in desktop user for all devices
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", MODE="0660", TAG+="uaccess"
+
+# Open raw USB access to logged-in desktop user for all devices
+SUBSYSTEM=="usb", MODE="0660", TAG+="uaccess"
+{% else %}
+{% for v in webusb_vendors %}
+
+# Vendor {{ v }}: hidraw and raw USB for the logged-in desktop user
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="{{ v }}", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="{{ v }}", MODE="0660", TAG+="uaccess"
+{% endfor %}
+{% endif %}

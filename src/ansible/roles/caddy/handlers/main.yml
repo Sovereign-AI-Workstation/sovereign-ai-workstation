@@ -1,0 +1,25 @@
+---
+# Caddy is a boundary service. A changed Caddyfile is only ever reloaded,
+# never restarted: a reload keeps existing connections. A changed Quadlet
+# (image, mounts) needs a restart; that only happens in the guarded step.
+- name: Reload Caddy
+  become: false
+  ansible.builtin.command:
+    argv: [podman, exec, caddy, caddy, reload, --config, /etc/caddy/Caddyfile, --adapter, caddyfile]
+  changed_when: true
+  when: caddy_was_running and not caddy_quadlet.changed
+
+- name: Reload user systemd for Caddy
+  become: false
+  ansible.builtin.systemd_service:
+    scope: user
+    daemon_reload: true
+
+- name: Restart Caddy
+  become: false
+  ansible.builtin.systemd_service:
+    name: caddy.service
+    scope: user
+    state: restarted
+  # Dry run: the Quadlet was not written, so the generated unit does not exist.
+  when: not ansible_check_mode

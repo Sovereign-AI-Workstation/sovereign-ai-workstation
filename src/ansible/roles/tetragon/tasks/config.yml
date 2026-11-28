@@ -1,0 +1,58 @@
+---
+- name: Make the configuration and policy directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+  loop:
+    - /etc/tetragon/tetragon.conf.d
+    - "{{ tetragon_options['tracing-policy-dir'] }}"
+    - "{{ tetragon_options['export-filename'] | dirname }}"
+
+- name: Write daemon options (file name = option, content = value)
+  ansible.builtin.copy:
+    dest: "/etc/tetragon/tetragon.conf.d/{{ item.key }}"
+    content: "{{ item.value }}\n"
+    owner: root
+    group: root
+    mode: "0640"
+  loop: "{{ tetragon_options | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}={{ item.value }}"
+  notify: Restart Tetragon
+
+- name: Deploy the tracing policies
+  ansible.builtin.template:
+    src: "{{ item }}.yaml.j2"
+    dest: "{{ tetragon_options['tracing-policy-dir'] }}/{{ item }}.yaml"
+    owner: root
+    group: root
+    mode: "0640"
+  loop: "{{ tetragon_policies }}"
+  notify: Restart Tetragon
+
+# Authoritative: a policy file this role does not render is removed.
+- name: Find policy files on the host
+  ansible.builtin.find:
+    paths: "{{ tetragon_options['tracing-policy-dir'] }}"
+    patterns: ["*.yaml", "*.yml"]
+  register: tetragon_policy_files
+
+- name: Remove unmanaged policies
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: >-
+    {{ tetragon_policy_files.files | map(attribute='path')
+       | reject('in', tetragon_policies | map('regex_replace', '^(.*)$', tetragon_options['tracing-policy-dir'] ~ '/\1.yaml') | list)
+       | list }}
+  notify: Restart Tetragon
+
+- name: Enable Tetragon at boot
+  ansible.builtin.systemd_service:
+    name: tetragon
+    enabled: true
+    state: started
+  when: not ansible_check_mode or tetragon_installed.rc == 0

@@ -1,0 +1,86 @@
+---
+# Structurizr MCP: it answers, the gateway hosts its tools, and its network
+# reaches neither the internet nor the host. Fails closed: any probe that
+# succeeds in getting out stops the play. Status: UNTESTED on quantum.
+
+- name: Call the validate tool directly (stateless, no session)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.structurizr_mcp }}/mcp"
+    method: POST
+    use_proxy: false
+    headers:
+      Accept: "application/json, text/event-stream"
+      MCP-Protocol-Version: "2025-06-18"
+    body_format: json
+    body:
+      jsonrpc: "2.0"
+      id: 1
+      method: tools/call
+      params: {name: validate, arguments: {dsl: "workspace { model { s = softwareSystem \"S\" } }"}}
+    return_content: true
+  register: boundary_mcp_validate
+  retries: 24
+  delay: 5
+  until: boundary_mcp_validate.status == 200
+
+- name: Assert validate answered OK
+  ansible.builtin.assert:
+    that: >-
+      (boundary_mcp_validate.json.result.content | default([]) | map(attribute='text') | join('')) == 'OK'
+    fail_msg: "validate returned {{ boundary_mcp_validate.content | default('nothing') | truncate(400) }}"
+    quiet: true
+
+- name: List the tools the gateway offers
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.gateway }}/v1/tools"
+    use_proxy: false
+    return_content: true
+  register: boundary_gateway_tools
+  retries: 12
+  delay: 5
+  until: boundary_gateway_tools.status == 200
+
+- name: Assert the gateway hosts the Structurizr tools, and only the safe groups
+  ansible.builtin.assert:
+    that:
+      - "'structurizr__validate' in boundary_gateway_tools.json.tools"
+      - "'structurizr__export-mermaid' in boundary_gateway_tools.json.tools"
+      # Exactly the -dsl, -mermaid and -plantuml groups: no server tool
+      # (createWorkspace, getWorkspace, ...) slipped in.
+      - >-
+        boundary_gateway_tools.json.tools | select('match', '^structurizr__') | list | sort
+        == boundary_structurizr_mcp_expected | sort
+    fail_msg: "gateway tools: {{ boundary_gateway_tools.json.tools | default([]) }}"
+    quiet: true
+
+- name: Probe egress from the tools network (must fail)
+  # The gateway image is local and has busybox wget. Each probe must fail.
+  become: false
+  ansible.builtin.command:
+    argv:
+      - podman
+      - run
+      - --rm
+      - --network={{ boundary_tools_network_name }}
+      - --entrypoint=wget
+      - "{{ boundary_tools_probe_image }}"
+      - -q
+      - -T
+      - "5"
+      - -O
+      - /dev/null
+      - "{{ item }}"
+  loop:
+    - https://example.com/
+    - "http://host.containers.internal:{{ ports.gateway }}/healthz"
+    - "http://host.containers.internal:{{ ports.llm_hasher }}/readyz"
+  register: boundary_tools_probe
+  changed_when: false
+  failed_when: boundary_tools_probe.rc == 0
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      Structurizr MCP ok: validate answered OK, the gateway hosts
+      {{ boundary_gateway_tools.json.tools | select('match', '^structurizr__') | list | join(', ') }},
+      and {{ boundary_tools_probe.results | length }} egress probes were refused.

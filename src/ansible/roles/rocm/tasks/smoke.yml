@@ -1,0 +1,143 @@
+---
+# Enforce-mode proof for the ROCm profiles. Runs as the admin user, the way
+# the tools are actually used. Fail closed: on failure the profiles stay
+# enforced and the play stops with the denials that caused it.
+- name: Smoke test ROCm under its AppArmor profiles
+  when: not ansible_check_mode
+  # The PATH cron, systemd units and ai-power-control get: no virtualenv, so
+  # `#!/usr/bin/env python3` tools run the system python (2026-10-04: make's
+  # PATH carried the Ansible venv into the test).
+  environment:
+    PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  block:
+    - name: Record the start of the smoke test
+      ansible.builtin.command:
+        argv: [date, +%s]
+      register: rocm_smoke_t0
+      changed_when: false
+
+    - name: Confirm every profile is loaded in the expected mode
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; for p in {{ (rocm_profile_files | map('basename') | list) | join(' ') }}; do
+          grep -qx "$p ({{ 'complain' if rocm_apparmor_complain | bool else 'enforce' }})"
+          /sys/kernel/security/apparmor/profiles || echo "MISSING $p"; done
+      register: rocm_smoke_loaded
+      changed_when: false
+      failed_when: rocm_smoke_loaded.stdout | length > 0
+
+    - name: Rocminfo sees {{ gpu_arch }}
+      ansible.builtin.command:
+        argv: ["{{ rocm_tree.stdout }}/bin/rocminfo"]
+      become: true
+      become_user: "{{ admin_user }}"
+      register: rocm_smoke_rocminfo
+      changed_when: false
+      failed_when: gpu_arch not in rocm_smoke_rocminfo.stdout
+
+    - name: Agent enumerator lists {{ gpu_arch }}
+      ansible.builtin.command:
+        argv: ["{{ rocm_tree.stdout }}/bin/rocm_agent_enumerator"]
+      become: true
+      become_user: "{{ admin_user }}"
+      register: rocm_smoke_enum
+      changed_when: false
+      failed_when: gpu_arch not in rocm_smoke_enum.stdout
+      when: rocm_device_profiles | selectattr('name', 'equalto', 'rocm_agent_enumerator') | list
+
+    - name: ROCm SMI reads use and power (read-only)
+      ansible.builtin.command:
+        argv: ["{{ rocm_tree.stdout }}/bin/rocm-smi", --showuse, --showpower]
+      become: true
+      become_user: "{{ admin_user }}"
+      changed_when: false
+      when: rocm_device_profiles | selectattr('name', 'equalto', 'rocm-smi') | list
+
+    - name: AMD SMI reads static GPU data (read-only)
+      ansible.builtin.command:
+        argv: ["{{ rocm_tree.stdout }}/bin/amd-smi", static, --asic, -g, "0"]
+      become: true
+      become_user: "{{ admin_user }}"
+      changed_when: false
+      when: rocm_device_profiles | selectattr('name', 'equalto', 'amd-smi') | list
+
+    - name: Check for the HIP headers
+      ansible.builtin.stat:
+        path: "{{ rocm_tree.stdout }}/include/hip/hip_runtime.h"
+      register: rocm_hip_headers
+
+    - name: Say why the HIP compile test is skipped
+      ansible.builtin.debug:
+        msg: >-
+          No HIP headers in {{ rocm_tree.stdout }}/include: the rocm,graphics use cases do
+          not install amdrocm-runtime-devel. Add the hiplibsdk use case to test hipcc.
+      when: not rocm_hip_headers.stat.exists
+
+    - name: Make a scratch directory for the HIP build
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: rocm-smoke-
+      become: true
+      become_user: "{{ admin_user }}"
+      register: rocm_smoke_dir
+      when: rocm_hip_headers.stat.exists
+
+    - name: Stage the HIP smoke program
+      ansible.builtin.copy:
+        src: vadd.hip
+        dest: "{{ rocm_smoke_dir.path }}/vadd.hip"
+        mode: "0644"
+      become: true
+      become_user: "{{ admin_user }}"
+      when: rocm_hip_headers.stat.exists
+
+    - name: Compile with hipcc under rocm-toolchain
+      ansible.builtin.command:
+        argv: ["{{ rocm_tree.stdout }}/bin/hipcc", "--offload-arch={{ gpu_arch }}",
+               -o, "{{ rocm_smoke_dir.path }}/vadd", "{{ rocm_smoke_dir.path }}/vadd.hip"]
+      become: true
+      become_user: "{{ admin_user }}"
+      changed_when: false
+      when: rocm_hip_headers.stat.exists
+
+    - name: Run the kernel on the GPU
+      ansible.builtin.command:
+        argv: ["{{ rocm_smoke_dir.path }}/vadd"]
+      become: true
+      become_user: "{{ admin_user }}"
+      register: rocm_smoke_run
+      changed_when: false
+      failed_when: rocm_smoke_run.stdout | trim != 'PASS'
+      when: rocm_hip_headers.stat.exists
+
+  rescue:
+    - name: Collect AppArmor denials since the smoke test began
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; sleep 2;
+          { if systemctl -q is-active auditd; then ausearch -m AVC -ts recent --raw 2>/dev/null;
+          else journalctl -k -o cat --since @{{ rocm_smoke_t0.stdout | default(0) }}; fi; }
+          | grep 'apparmor="DENIED"' | grep 'profile="rocm-'
+          | sed -E 's#/proc/[0-9]+/#/proc/PID/#' | sort | uniq -c | sort -rn | head -40
+      register: rocm_smoke_denied
+      changed_when: false
+      failed_when: false
+
+    - name: Fail closed with the evidence
+      ansible.builtin.fail:
+        msg: |
+          A ROCm smoke test failed under the rocm-* profiles
+          ({{ 'complain' if rocm_apparmor_complain | bool else 'ENFORCE' }}). Failed task:
+          {{ ansible_failed_task.name | default('?') }}: {{ ansible_failed_result.msg | default(ansible_failed_result.stderr | default('')) }}
+          The profiles stay as deployed. Denials since the test began:
+          {{ rocm_smoke_denied.stdout | default('', true)
+             | default('(none found in the kernel log, which rate-limits them; run the failing tool under `strace -f -Z` to see the refused calls)', true) }}
+
+  always:
+    - name: Remove the scratch directory
+      ansible.builtin.file:
+        path: "{{ rocm_smoke_dir.path }}"
+        state: absent
+      when: rocm_smoke_dir.path is defined and not rocm_smoke_dir.skipped | default(false)

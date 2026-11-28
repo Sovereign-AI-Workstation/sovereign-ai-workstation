@@ -1,0 +1,31 @@
+---
+# roles/onedrive — run as admin_user with become=true (ansible.cfg); the
+# per-user tasks drop privilege with become: false. Status: UNTESTED on quantum.
+- name: Preflight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [onedrive, onedrive-preflight]
+
+- name: Client (abraunegg/onedrive from OBS)
+  ansible.builtin.import_tasks: client.yml
+  when: onedrive_state == 'present'
+  tags: [onedrive, onedrive-client]
+
+- name: GUI (OneDriveGUI AppImage)
+  ansible.builtin.import_tasks: gui.yml
+  when: onedrive_state == 'present'
+  tags: [onedrive, onedrive-gui]
+
+- name: Per-user profiles and GUI settings
+  ansible.builtin.import_tasks: user.yml
+  when: onedrive_state == 'present'
+  tags: [onedrive, onedrive-user]
+
+- name: Verify
+  ansible.builtin.import_tasks: verify.yml
+  when: onedrive_state == 'present'
+  tags: [onedrive, onedrive-verify]
+
+- name: Remove
+  ansible.builtin.import_tasks: absent.yml
+  when: onedrive_state == 'absent'
+  tags: [onedrive, onedrive-absent]

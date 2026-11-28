@@ -1,0 +1,17 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Reload the OpenClaw AppArmor profile
+  ansible.builtin.command:
+    argv: [apparmor_parser, -r, "/etc/apparmor.d/{{ openclaw_apparmor_profile }}"]
+  changed_when: true
+
+# Not in a dry run: on a first plan the unit does not exist yet.
+- name: Restart the OpenClaw gateway
+  ansible.builtin.systemd_service:
+    name: "{{ openclaw_service }}"
+    state: restarted
+    daemon_reload: true
+  when: not ansible_check_mode

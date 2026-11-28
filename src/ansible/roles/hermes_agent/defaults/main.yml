@@ -1,0 +1,71 @@
+---
+# roles/hermes_agent — Nous Research Hermes Agent (CLI) as a fenced local agent
+# harness. Runtime reaches exactly two things: the sovereign gateway on loopback
+# (Claude, tokenized; local models) and GitHub. Install-time also reaches PyPI
+# (hash-locked by uv.lock). Change record: Automation/hermes-agent-change-record.md
+# Status: UNTESTED on quantum.
+
+# --- Pins (bin/hermes-pin fills these in host_vars; empty = refuse) -------------
+hermes_repo: https://github.com/NousResearch/hermes-agent.git
+hermes_commit: ""                 # 40-hex commit on main
+hermes_uv_version: ""             # astral-sh/uv release, e.g. "0.9.5"
+hermes_uv_sha256: ""              # of uv-x86_64-unknown-linux-gnu.tar.gz, from the release's .sha256
+hermes_extras: []                 # pyproject extras; none needed for a custom OpenAI-compatible endpoint
+
+# --- Models ------------------------------------------------------------------
+# Main model: a claude-* name, so the gateway tokenizes it and sends it out.
+# Hermes refuses < 64K context; the local route serves 32K, so local models
+# cannot be the main model (2026-10-15 decision: Claude main, local auxiliary).
+hermes_model: ""                  # e.g. the Anthropic model ID the gateway forwards
+hermes_model_context: 200000      # pinned: stops OpenRouter/models.dev lookups
+# Auxiliary tasks pinned to local models through the same gateway (no egress).
+# Vision MUST be local: the gateway refuses images on the cloud route (D9).
+hermes_aux_text_model: "{{ default_chat_model }}"   # compression, summaries
+hermes_aux_vision_model: qwen3-vl:8b
+hermes_gateway_url: "http://127.0.0.1:{{ ports.gateway }}/v1"
+
+# Toolsets that call third-party services, messaging or the desktop. Removed
+# everywhere (agent.disabled_toolsets). The fence blocks them anyway.
+hermes_disabled_toolsets:
+  [web, search, browser, image_gen, video_gen, video, tts, connections, catalog,
+   x_search, computer_use, desktop_ui, project, cronjob, discord, discord_admin,
+   feishu_doc, feishu_drive, yuanbao]
+
+# --- Identity and layout --------------------------------------------------------
+hermes_user: hermes
+hermes_prefix: /opt/hermes                         # root-owned, read-only to hermes
+hermes_venv: "{{ hermes_prefix }}/venv"            # symlink -> venv-<commit12>
+hermes_bin: "{{ hermes_venv }}/bin/hermes"
+hermes_state: /var/lib/hermes                      # $HOME, 0700
+hermes_home: "{{ hermes_state }}/home"             # HERMES_HOME: config, sessions, memory, skills
+hermes_workspace_root: /srv/datalake/hermes
+hermes_workspace: "{{ hermes_workspace_root }}/work"   # the only place it writes; 2770 hermes, operator in group
+hermes_operator_in_group: true
+hermes_cache: /var/cache/hermes
+hermes_token_file: /etc/credstore/hermes.github-token  # 0600 root; LoadCredential=, never env
+hermes_git_name: Valdemar Lemche
+hermes_git_email: valdemar@lemche.net
+
+# --- Sandbox (hermes-run: transient systemd unit per session) ---------------------
+hermes_memory_max: 6G
+hermes_cpu_quota: "800%"
+hermes_tasks_max: 1024
+hermes_inaccessible_paths:
+  - /srv/projects
+  - /srv/corpora
+  - /media/windows
+  - /var/backups
+  - /var/lib/containers
+  - /var/lib/lancedb
+  - /var/lib/openclaw
+  - /var/lib/ollama
+  - /etc/openclaw
+  - /etc/step-ca
+  - /srv/datalake/lemonade
+
+# --- Fence (nftables, uid hermes) ---------------------------------------------------
+# Loopback: gateway port and the stub resolver only. Off-host: GitHub's published
+# ranges (api.github.com/meta keys below), TCP 443 and 22 only. Everything else rejected.
+hermes_github_meta_keys: [git, api, web]
+hermes_github_ports: [443, 22]
+hermes_loopback_dns: [127.0.0.53, 127.0.0.54]

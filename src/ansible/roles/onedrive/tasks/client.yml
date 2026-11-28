@@ -1,0 +1,185 @@
+---
+# abraunegg/onedrive from the OBS repository upstream endorses. Steps mirror
+# docs/ubuntu-package-install.md, with the key checked by fingerprint first.
+
+- name: Create the key staging directory
+  ansible.builtin.file:
+    path: /var/cache/onedrive-obs
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  check_mode: false
+
+- name: Fetch the OBS project key (every run, to pick up OBS's expiry extensions)
+  # Runs in check mode too, into the staging directory only, so the
+  # fingerprint check below is real in a dry run.
+  ansible.builtin.get_url:
+    url: "{{ onedrive_obs_key_url }}"
+    dest: /var/cache/onedrive-obs/Release.key
+    owner: root
+    group: root
+    mode: "0644"
+    force: true
+  check_mode: false
+
+- name: Read the key's fingerprint and expiry
+  ansible.builtin.command:
+    argv:
+      - bash
+      - -c
+      - |
+        set -euo pipefail
+        h=$(mktemp -d); trap 'rm -rf "$h"' EXIT
+        GNUPGHOME=$h gpg --batch --with-colons --show-keys /var/cache/onedrive-obs/Release.key
+  register: onedrive_key_info
+  changed_when: false
+  check_mode: false
+
+- name: Parse the key listing
+  ansible.builtin.set_fact:
+    onedrive_key_fpr: "{{ (onedrive_key_info.stdout_lines | select('match', '^fpr:') | first).split(':')[9] }}"
+    onedrive_key_expires: "{{ (onedrive_key_info.stdout_lines | select('match', '^pub:') | first).split(':')[6] }}"
+
+- name: Refuse a key with the wrong fingerprint
+  ansible.builtin.assert:
+    that: onedrive_key_fpr == onedrive_obs_key_fingerprint
+    fail_msg: >-
+      {{ onedrive_obs_key_url }} now carries {{ onedrive_key_fpr }}, expected
+      {{ onedrive_obs_key_fingerprint }}. Not trusted. If OBS rotated the key,
+      verify the new one out of band before changing onedrive_obs_key_fingerprint.
+    quiet: true
+
+- name: Refuse an expired key
+  ansible.builtin.assert:
+    that: onedrive_key_expires == '' or (onedrive_key_expires | int) > (ansible_facts.date_time.epoch | int)
+    fail_msg: >-
+      The OBS key expired on {{ '%Y-%m-%d' | strftime(onedrive_key_expires | int) }}
+      and OBS has not published an extension yet. apt would refuse the
+      repository; try again later.
+    quiet: true
+
+- name: Warn when the key expires soon
+  ansible.builtin.debug:
+    msg: >-
+      OBS key {{ onedrive_key_fpr[-16:] }} expires
+      {{ '%Y-%m-%d' | strftime(onedrive_key_expires | int) }}. Re-run this step
+      after OBS extends it (same fingerprint), or apt update will start failing.
+  when:
+    - onedrive_key_expires != ''
+    - (onedrive_key_expires | int) - (ansible_facts.date_time.epoch | int) < onedrive_obs_key_warn_days * 86400
+
+- name: Install the verified key
+  ansible.builtin.copy:
+    src: /var/cache/onedrive-obs/Release.key
+    dest: "{{ onedrive_keyring }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Remove a hand-made repository entry from the upstream instructions
+  # Same repository under another name makes apt warn "configured multiple
+  # times" and leaves a second, unchecked keyring in play.
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/apt/sources.list.d/onedrive.list
+    - /usr/share/keyrings/obs-onedrive.gpg
+
+- name: Add the OBS repository
+  ansible.builtin.deb822_repository:
+    name: onedrive-obs
+    types: [deb]
+    uris: ["{{ onedrive_obs_base }}"]
+    suites: ["./"]
+    architectures: [amd64]
+    signed_by: "{{ onedrive_keyring }}"
+  register: onedrive_repo
+
+- name: Pin onedrive to the OBS build
+  # 1001 lets apt replace an archive build even when the archive version is
+  # higher; upstream says the archive package must not be used.
+  ansible.builtin.copy:
+    dest: /etc/apt/preferences.d/onedrive-obs.pref
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by roles/onedrive.
+      Package: onedrive
+      Pin: origin "download.opensuse.org"
+      Pin-Priority: 1001
+  register: onedrive_pin
+
+- name: Read installed packages
+  ansible.builtin.package_facts:
+    manager: apt
+
+- name: Install the client
+  # 'latest' only when it is missing or not an OBS build (+np suffix), so a
+  # converged host is not upgraded behind the operator's back.
+  ansible.builtin.apt:
+    name: onedrive
+    state: "{{ 'latest' if onedrive_needs_obs else 'present' }}"
+    install_recommends: false
+    update_cache: "{{ onedrive_repo.changed or onedrive_pin.changed or onedrive_needs_obs }}"
+  vars:
+    onedrive_needs_obs: "{{ 'onedrive' not in ansible_facts.packages or '+np' not in ansible_facts.packages['onedrive'][0].version }}"
+  when: not ansible_check_mode or not onedrive_repo.changed
+  register: onedrive_installed
+
+- name: Re-read installed packages
+  ansible.builtin.package_facts:
+    manager: apt
+  when: onedrive_installed is changed
+
+- name: Require a client OneDriveGUI accepts
+  ansible.builtin.assert:
+    that:
+      - "'onedrive' in ansible_facts.packages"
+      - ansible_facts.packages['onedrive'][0].version is version(onedrive_min_version, '>=')
+      - "'+np' in ansible_facts.packages['onedrive'][0].version"
+    fail_msg: >-
+      onedrive {{ ansible_facts.packages['onedrive'][0].version | default('missing') }}
+      installed; need the OBS build >= {{ onedrive_min_version }}.
+    quiet: true
+  when: not ansible_check_mode
+
+# --- One sync engine per account: the GUI's --monitor, never a unit too -------
+# Two monitors on one config corrupt the client's item database.
+- name: Remove a global enable of the user unit
+  ansible.builtin.file:
+    path: /etc/systemd/user/default.target.wants/onedrive.service
+    state: absent
+
+- name: Remove admin_user's own enable of the user unit
+  become: false
+  ansible.builtin.file:
+    path: "{{ ansible_facts.user_dir }}/.config/systemd/user/default.target.wants/onedrive.service"
+    state: absent
+
+- name: Stop a running user unit
+  become: false
+  ansible.builtin.command:
+    argv: [systemctl, --user, stop, onedrive.service]
+  register: onedrive_user_stop
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Read the system unit for admin_user
+  ansible.builtin.command:
+    argv: [systemctl, is-enabled, "onedrive@{{ admin_user }}.service"]
+  register: onedrive_sys_enabled
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Disable the system unit for admin_user
+  ansible.builtin.systemd_service:
+    name: "onedrive@{{ admin_user }}.service"
+    enabled: false
+    state: stopped
+  when: onedrive_sys_enabled.stdout | trim == 'enabled'

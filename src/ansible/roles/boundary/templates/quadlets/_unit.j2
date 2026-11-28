@@ -1,0 +1,10 @@
+{# Shared [Unit] head. Expects: desc, after (list of unit names, may be empty). #}
+# {{ ansible_managed }}
+# Source of truth for the definition: src/compose/sovereign-stack.yml (keep in sync).
+[Unit]
+Description={{ desc }}
+PartOf={{ boundary_target }}
+Wants={{ (['network-online.target'] + after) | join(' ') }}
+After={{ (['network-online.target'] + after) | join(' ') }}
+{# The line below keeps the newline Jinja would trim at the end of an include. #}
+{{ '' }}

@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: Valdemar Lemche
+  license: "proprietary"
+  role_name: tetragon
+  description: >-
+    Tetragon eBPF runtime observability for quantum: exec, file-open and
+    connect events for Ollama and the boundary services, and one in-kernel
+    enforcement policy (llama-server stays on loopback).
+  min_ansible_version: "2.16"
+dependencies: []

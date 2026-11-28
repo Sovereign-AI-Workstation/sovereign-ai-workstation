@@ -1,0 +1,57 @@
+---
+# A12. The profile name is unchanged ('openclaw'); its content is new. The old
+# one was written for python3 and was never attached to a running process.
+#
+# The kernel must hold THIS file's profile before the unit starts, so the
+# reload happens here, not in a handler. 2026-10-15 on quantum: the reload was
+# a handler, the unit start came first, and Node ran under the old python3
+# profile (enforce mode, no rules for /opt/openclaw) and aborted in
+# InitializeOncePerProcess. The earlier "load only if absent" check could not
+# see that, because the old profile has the same name.
+- name: Deploy the OpenClaw AppArmor profile
+  ansible.builtin.template:
+    src: openclaw.apparmor.j2
+    dest: "/etc/apparmor.d/{{ openclaw_apparmor_profile }}"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: apparmor_parser -Q -K %s
+  register: openclaw_aa_file
+  notify: Restart the OpenClaw gateway
+
+- name: Read the profiles loaded in the kernel
+  ansible.builtin.command:
+    argv: [cat, /sys/kernel/security/apparmor/profiles]
+  register: openclaw_aa_loaded
+  changed_when: false
+  check_mode: false
+  failed_when:
+    - openclaw_aa_loaded.rc != 0
+    - not ansible_check_mode
+
+- name: Work out the loaded mode the file asks for
+  ansible.builtin.set_fact:
+    openclaw_aa_expected: "{{ openclaw_apparmor_profile }} ({{ 'complain' if openclaw_apparmor_complain | bool else 'enforce' }})"
+
+# A dry run must report a stale kernel profile as a change, or `make` calls the
+# step converged while the old profile is still enforcing (2026-10-15).
+- name: Report a kernel profile that does not match the file (dry run)
+  ansible.builtin.debug:
+    msg: >-
+      Kernel holds {{ openclaw_aa_loaded.stdout_lines | select('match', '^' ~ openclaw_apparmor_profile ~ ' ') | list }},
+      the file asks for '{{ openclaw_aa_expected }}'; would reload.
+  changed_when: true
+  when:
+    - ansible_check_mode
+    - openclaw_aa_expected not in openclaw_aa_loaded.stdout_lines
+
+# Replace when the file changed, when the profile is missing, or when the
+# kernel holds it in the wrong mode (a stale profile of the same name).
+- name: Load the profile into the kernel
+  ansible.builtin.command:
+    argv: [apparmor_parser, -r, "/etc/apparmor.d/{{ openclaw_apparmor_profile }}"]
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - openclaw_aa_file is changed or openclaw_aa_expected not in openclaw_aa_loaded.stdout_lines
+  notify: Restart the OpenClaw gateway

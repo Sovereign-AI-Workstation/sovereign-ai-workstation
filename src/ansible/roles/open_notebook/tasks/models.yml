@@ -1,0 +1,256 @@
+---
+# Open Notebook's model registry (2026-10-15). Models live in SurrealDB and were
+# only ever added by hand in the UI. This registers open_notebook_catalogue —
+# chat and vision models as `language` on provider openai_compatible (the
+# gateway), embedding models as `embedding` on provider ollama — with no stored
+# credential, so no provider secret enters the database. Then it sets the
+# default slots. Additive: a model added by hand is left alone and reported.
+# With speech_enabled (2026-10-16) it also registers speech_stt_model as
+# `speech_to_text` and speech_tts_model as `text_to_speech`, both on
+# openai_compatible — which for those two types resolves to the local speech
+# service through OPENAI_COMPATIBLE_BASE_URL_STT/_TTS, not the gateway (the
+# Quadlet) — and sets default_speech_to_text_model / default_text_to_speech_model.
+#
+# API (lfnovo/open-notebook, api/routers/models.py and api/auth.py on main,
+# read 2026-10-15; the pinned image is 1.15.0): GET/POST /api/models,
+# GET/PUT /api/models/defaults (PUT is partial: absent fields are untouched),
+# auth `Authorization: Bearer <app password>`. Reached through the frontend's
+# /api proxy on the published loopback port — the API itself is pod-local.
+#
+# The app password is read with slurp and every task that carries it is
+# no_log: it never reaches argv, the environment or the log (invariant 4).
+# Status: UNTESTED on quantum.
+- name: Read the app password (never printed)
+  ansible.builtin.slurp:
+    src: "{{ open_notebook_credentials | expanduser }}/open-notebook.password"
+  register: open_notebook_reg_pw
+  no_log: true
+  check_mode: false
+  failed_when: false
+
+- name: Read the registered models
+  ansible.builtin.uri:
+    url: "{{ open_notebook_api }}/models"
+    headers:
+      Authorization: "Bearer {{ open_notebook_reg_pw.content | default('') | b64decode | trim }}"
+    use_proxy: false
+    status_code: [200]
+  register: open_notebook_reg_models
+  no_log: true
+  check_mode: false
+  # In a dry run on a fresh install the app is not up yet: everything counts
+  # as to-register. A real run fails below instead.
+  failed_when: false
+
+- name: Fail closed if the registry cannot be read in a real run
+  ansible.builtin.assert:
+    that: open_notebook_reg_models.status | default(-1) == 200
+    fail_msg: >-
+      GET {{ open_notebook_api }}/models answered {{ open_notebook_reg_models.status | default('nothing') }}.
+      401 = the password in open-notebook.password is not the one the app
+      loaded; 404 = the frontend does not proxy /api; -1 = the pod is down.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Start from empty work lists
+  ansible.builtin.set_fact:
+    open_notebook_reg_have: "{{ (open_notebook_reg_models.json | default([])) if (open_notebook_reg_models.status | default(-1)) == 200 else [] }}"
+    open_notebook_reg_wanted: []
+    open_notebook_reg_missing: []
+
+- name: Declare the wanted entries
+  ansible.builtin.set_fact:
+    open_notebook_reg_wanted: >-
+      {{ open_notebook_reg_wanted + [{
+           'name': item.name,
+           'provider': open_notebook_embedding_provider if item.role == 'embedding' else open_notebook_chat_provider,
+           'type': 'embedding' if item.role == 'embedding' else 'language'}] }}
+  loop: "{{ open_notebook_catalogue | selectattr('role', 'in', ['chat', 'vision', 'embedding']) | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Declare the speech entries (local speech service, roles/speech)
+  ansible.builtin.set_fact:
+    open_notebook_reg_wanted: >-
+      {{ open_notebook_reg_wanted + [
+           {'name': speech_stt_model, 'provider': open_notebook_speech_provider, 'type': 'speech_to_text'},
+           {'name': speech_tts_model, 'provider': open_notebook_speech_provider, 'type': 'text_to_speech'}] }}
+  when: speech_enabled | default(false) | bool
+
+- name: Check the speech service (registration does not need it; transcription does)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.speech }}/health"
+    use_proxy: false
+  register: open_notebook_speech_health
+  check_mode: false
+  failed_when: false
+  when: speech_enabled | default(false) | bool
+
+- name: Warn when the speech service is not answering
+  ansible.builtin.debug:
+    msg: >-
+      The local speech service on 127.0.0.1:{{ ports.speech }} is not answering
+      ({{ open_notebook_speech_health.status | default('no answer') }}). Open Notebook's
+      transcription and podcasts fail (closed) until `make speech` has run.
+  when:
+    - speech_enabled | default(false) | bool
+    - open_notebook_speech_health.status | default(-1) != 200
+
+- name: Work out which are missing (same name, provider and type)
+  # Open Notebook rejects a case-insensitive duplicate with 400, so a hand-made
+  # entry differing only in case fails the POST loudly rather than doubling up.
+  ansible.builtin.set_fact:
+    open_notebook_reg_missing: "{{ open_notebook_reg_missing + [item] }}"
+  loop: "{{ open_notebook_reg_wanted }}"
+  loop_control:
+    label: "{{ item.type }} {{ item.provider }} {{ item.name }}"
+  when: >-
+    open_notebook_reg_have
+    | selectattr('name', 'equalto', item.name)
+    | selectattr('provider', 'equalto', item.provider)
+    | selectattr('type', 'equalto', item.type)
+    | list | length == 0
+
+- name: Report models registered by hand (left alone)
+  ansible.builtin.debug:
+    msg: >-
+      Not in the catalogue, left as is:
+      {{ open_notebook_reg_have | rejectattr('name', 'in', open_notebook_reg_wanted | map(attribute='name') | list)
+         | map(attribute='name') | list }}
+  when: open_notebook_reg_have | rejectattr('name', 'in', open_notebook_reg_wanted | map(attribute='name') | list) | list | length > 0
+
+- name: Report the registrations (a change, so a dry run does not call this converged)
+  ansible.builtin.debug:
+    msg: "To register: {{ open_notebook_reg_missing | map(attribute='name') | join(', ') if open_notebook_reg_missing else 'nothing' }}"
+  changed_when: open_notebook_reg_missing | length > 0
+
+- name: Register the missing models
+  ansible.builtin.uri:
+    url: "{{ open_notebook_api }}/models"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ open_notebook_reg_pw.content | b64decode | trim }}"
+    body_format: json
+    body: "{{ item }}"
+    use_proxy: false
+    status_code: [200, 201]
+  loop: "{{ open_notebook_reg_missing }}"
+  register: open_notebook_reg_created
+  no_log: true
+  changed_when: true
+  when: not ansible_check_mode
+
+- name: Read the models and the default slots again
+  ansible.builtin.uri:
+    url: "{{ open_notebook_api }}/{{ item }}"
+    headers:
+      Authorization: "Bearer {{ open_notebook_reg_pw.content | default('') | b64decode | trim }}"
+    use_proxy: false
+  loop: [models, models/defaults]
+  register: open_notebook_reg_now
+  no_log: true
+  check_mode: false
+  failed_when: false
+
+- name: Work out the default slots
+  # Matched on provider too: a hand-registered `ollama` entry with the same
+  # name would send chat around the gateway's routing.
+  ansible.builtin.set_fact:
+    open_notebook_reg_defaults_have: "{{ _now[1].json | default({}) if _now[1].status | default(-1) == 200 else {} }}"
+    open_notebook_reg_lang_id: >-
+      {{ (_models | selectattr('name', 'equalto', open_notebook_default_language_model)
+          | selectattr('provider', 'equalto', open_notebook_chat_provider)
+          | selectattr('type', 'equalto', 'language') | map(attribute='id') | list + [''])
+         | first }}
+    open_notebook_reg_embed_id: >-
+      {{ (_models | selectattr('name', 'equalto', open_notebook_default_embedding_model)
+          | selectattr('provider', 'equalto', open_notebook_embedding_provider)
+          | selectattr('type', 'equalto', 'embedding') | map(attribute='id') | list + [''])
+         | first }}
+    open_notebook_reg_stt_id: >-
+      {{ (_models | selectattr('name', 'equalto', speech_stt_model | default(''))
+          | selectattr('provider', 'equalto', open_notebook_speech_provider)
+          | selectattr('type', 'equalto', 'speech_to_text') | map(attribute='id') | list + [''])
+         | first }}
+    open_notebook_reg_tts_id: >-
+      {{ (_models | selectattr('name', 'equalto', speech_tts_model | default(''))
+          | selectattr('provider', 'equalto', open_notebook_speech_provider)
+          | selectattr('type', 'equalto', 'text_to_speech') | map(attribute='id') | list + [''])
+         | first }}
+  vars:
+    _now: "{{ open_notebook_reg_now.results }}"
+    _models: "{{ _now[0].json | default([]) if _now[0].status | default(-1) == 200 else [] }}"
+
+- name: Declare the wanted default slots
+  ansible.builtin.set_fact:
+    open_notebook_reg_defaults_want: >-
+      {{ {'default_chat_model': open_notebook_reg_lang_id,
+          'default_transformation_model': open_notebook_reg_lang_id,
+          'large_context_model': open_notebook_reg_lang_id,
+          'default_tools_model': open_notebook_reg_lang_id}
+         | combine({'default_embedding_model': open_notebook_reg_embed_id}
+                   if (open_notebook_enforce_embedding_default | bool
+                       or not (open_notebook_reg_defaults_have.default_embedding_model | default(none)))
+                   else {})
+         | combine({'default_speech_to_text_model': open_notebook_reg_stt_id,
+                    'default_text_to_speech_model': open_notebook_reg_tts_id}
+                   if speech_enabled | default(false) | bool else {}) }}
+
+- name: Warn when the embedding default differs and is left alone
+  ansible.builtin.debug:
+    msg: >-
+      Open Notebook's default embedding model is {{ open_notebook_reg_defaults_have.default_embedding_model }},
+      not {{ open_notebook_default_embedding_model }} ({{ open_notebook_reg_embed_id }}). Left as is:
+      changing it orphans the stored vectors. Set open_notebook_enforce_embedding_default
+      to true and re-embed the sources if that is what you want.
+  when:
+    - open_notebook_reg_defaults_have.default_embedding_model | default(none)
+    - open_notebook_reg_embed_id | length > 0
+    - open_notebook_reg_defaults_have.default_embedding_model != open_notebook_reg_embed_id
+    - not open_notebook_enforce_embedding_default | bool
+
+- name: Start the change set
+  ansible.builtin.set_fact:
+    open_notebook_reg_defaults_change: {}
+    # In a dry run before registration there are no ids yet: those slots are
+    # reported as pending, and a real run fails if they are still empty.
+    open_notebook_reg_defaults_unknown: >-
+      {{ open_notebook_reg_defaults_want | dict2items | selectattr('value', 'in', ['', none])
+         | map(attribute='key') | list }}
+
+- name: Collect the slots that differ
+  ansible.builtin.set_fact:
+    open_notebook_reg_defaults_change: "{{ open_notebook_reg_defaults_change | combine({item.key: item.value}) }}"
+  loop: "{{ open_notebook_reg_defaults_want | dict2items | rejectattr('value', 'in', ['', none]) | list }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: (open_notebook_reg_defaults_have[item.key] | default(none)) != item.value
+
+- name: Report the default slots (a change, so a dry run does not call this converged)
+  ansible.builtin.debug:
+    msg: "Default slots to set: {{ (open_notebook_reg_defaults_change.keys() | list) + open_notebook_reg_defaults_unknown }}"
+  changed_when: (open_notebook_reg_defaults_change | length > 0) or (open_notebook_reg_defaults_unknown | length > 0)
+
+- name: Fail closed if a default model is missing after registration
+  ansible.builtin.assert:
+    that: open_notebook_reg_defaults_unknown | length == 0
+    fail_msg: >-
+      No registered model for slots {{ open_notebook_reg_defaults_unknown }}
+      ({{ open_notebook_default_language_model }} / {{ open_notebook_default_embedding_model }}).
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Set the default slots
+  ansible.builtin.uri:
+    url: "{{ open_notebook_api }}/models/defaults"
+    method: PUT
+    headers:
+      Authorization: "Bearer {{ open_notebook_reg_pw.content | b64decode | trim }}"
+    body_format: json
+    body: "{{ open_notebook_reg_defaults_change }}"
+    use_proxy: false
+  no_log: true
+  changed_when: true
+  when:
+    - not ansible_check_mode
+    - open_notebook_reg_defaults_change | length > 0

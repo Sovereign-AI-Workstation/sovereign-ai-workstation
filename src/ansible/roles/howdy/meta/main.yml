@@ -1,0 +1,5 @@
+---
+# roles/ir_emitter supplies the binary and the root-owned emitter config the
+# PAM hook calls. It is listed before this role in playbooks/howdy.yml rather
+# than declared here, so howdy_ir_hook: false needs no emitter at all.
+dependencies: []

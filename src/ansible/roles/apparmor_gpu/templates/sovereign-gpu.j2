@@ -1,0 +1,40 @@
+# {{ ansible_managed }}
+# /etc/apparmor.d/abstractions/{{ apparmor_gpu_abstraction }}
+#
+# AMD GPU compute through ROCm/HIP on {{ gpu_arch }}. Device access only:
+# no libraries (each profile grants its own runtime), no sysfs writes (the
+# power/fan tools get those in their own profile), no network.
+#
+# Rules tagged [obs] were seen in the 2026-10-04 Ollama complain-mode log,
+# [inf] are inferred from how ROCr/libhsakmt open the device. The enforce-mode
+# smoke tests in roles/ollama and roles/rocm are what confirm them.
+
+  abi <abi/4.0>,
+
+  # KFD: queue creation, memory, doorbell and event pages are mmapped.
+  /dev/kfd mrw,                                   # [inf]
+  # DRM: render nodes carry compute; card nodes are opened for queries.
+  /dev/dri/ r,
+  /dev/dri/renderD* mrw,                          # [obs] wr file_mmap
+  /dev/dri/card* rw,                              # [inf]
+
+  # Topology and driver state. libhsakmt walks KFD topology; the runtimes
+  # read PCI identity and amdgpu parameters.
+  /sys/devices/virtual/kfd/** r,                  # [inf]
+  /sys/devices/pci*/** r,                         # [inf]
+  /sys/class/drm/ r,
+  /sys/class/drm/** r,
+  /sys/class/kfd/ r,
+  /sys/class/kfd/** r,
+  /sys/bus/pci/devices/ r,
+  /sys/bus/pci/devices/** r,
+  /sys/module/amdgpu/** r,                        # [inf]
+  @{sys}/devices/system/node/ r,                  # [obs] ROCr lists NUMA nodes (2026-10-04, strace)
+  @{sys}/devices/system/node/** r,                # [inf] NUMA, host-memory pools
+  @{sys}/devices/system/cpu/** r,
+
+  # Host memory sizing, CPU features.
+  @{PROC}/{cpuinfo,meminfo,stat} r,
+  /usr/share/libdrm/amdgpu.ids r,                 # [obs] libdrm marketing names
+  owner @{PROC}/@{pid}/cmdline r,                 # [obs] HIP/comgr read their own cmdline
+  owner @{PROC}/@{pid}/{maps,status,stat} r,

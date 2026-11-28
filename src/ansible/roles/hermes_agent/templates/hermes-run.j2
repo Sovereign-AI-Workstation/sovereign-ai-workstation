@@ -1,0 +1,43 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Runs Hermes Agent as {{ hermes_user }} in a transient, sandboxed systemd unit.
+#   hermes [args...]                       (operator, via /usr/local/bin/hermes + sudoers)
+#   hermes-run --sandbox-exec CMD [ARGS]   (root only: verification probes in the same sandbox)
+# Fails closed if the egress fence is not loaded. Status: UNTESTED on quantum.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[[ $EUID == 0 ]] || { echo "hermes-run: must run as root (use: hermes)" >&2; exit 1; }
+nft list table inet hermes_fence >/dev/null 2>&1 \
+  || { echo "hermes-run: egress fence not loaded (systemctl status hermes-fence); refusing" >&2; exit 1; }
+findmnt -n --target {{ hermes_workspace_root | dirname }} -o FSTYPE | grep -qx ext4 \
+  || { echo "hermes-run: {{ hermes_workspace_root | dirname }} is not mounted (ext4); refusing" >&2; exit 1; }
+
+cmd=({{ hermes_bin }})
+if [[ ${1:-} == --sandbox-exec ]]; then
+  [[ -z ${SUDO_USER:-} ]] || { echo "hermes-run: --sandbox-exec is root-only" >&2; exit 1; }
+  shift; cmd=(); mode=(--pipe)
+else
+  if [[ -t 0 && -t 1 ]]; then mode=(--pty); else mode=(--pipe); fi
+fi
+term=${TERM:-xterm-256color}; [[ $term =~ ^[A-Za-z0-9._+-]+$ ]] || term=xterm-256color
+cred=()
+[[ -s {{ hermes_token_file }} ]] && cred=(-p "LoadCredential=github-token:{{ hermes_token_file }}")
+
+exec systemd-run --quiet --wait --collect "${mode[@]}" --service-type=exec \
+  --unit="hermes-session-$(date +%s)-$$" \
+  --uid={{ hermes_user }} --gid={{ hermes_user }} \
+  --working-directory={{ hermes_workspace }} \
+  -p Requires=hermes-fence.service -p After=hermes-fence.service \
+  -p RequiresMountsFor={{ hermes_workspace_root }} \
+  -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes \
+  -p NoNewPrivileges=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes \
+  -p ProtectControlGroups=yes -p RestrictSUIDSGID=yes -p LockPersonality=yes \
+  -p RestrictAddressFamilies="AF_UNIX AF_INET AF_INET6" \
+  -p "ReadWritePaths={{ hermes_state }} {{ hermes_workspace }}" \
+  -p "InaccessiblePaths={% for p in hermes_inaccessible_paths %}-{{ p }} {% endfor %}" \
+  -p MemoryMax={{ hermes_memory_max }} -p CPUQuota={{ hermes_cpu_quota }} -p TasksMax={{ hermes_tasks_max }} \
+  "${cred[@]}" \
+  -E HOME={{ hermes_state }} -E HERMES_HOME={{ hermes_home }} -E TERM="$term" -E LANG=C.UTF-8 \
+  -E PATH={{ hermes_venv }}/bin:/usr/local/bin:/usr/bin:/bin \
+  -E GIT_CONFIG_GLOBAL=/etc/hermes/gitconfig -E GIT_TERMINAL_PROMPT=0 \
+  -- "${cmd[@]}" "$@"

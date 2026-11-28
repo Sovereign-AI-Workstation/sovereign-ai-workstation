@@ -1,0 +1,8 @@
+{% set desc = 'Kroki Mermaid companion' %}{% set after = [] %}
+{% include 'quadlets/_unit.j2' %}
+[Container]
+ContainerName=sovereign-kroki-mermaid
+Image=docker.io/yuzutech/kroki-mermaid:latest
+Network=sovereign-sandbox.network
+NoNewPrivileges=true
+{% include 'quadlets/_tail.j2' %}

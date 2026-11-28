@@ -1,0 +1,108 @@
+---
+- name: Create the cache directory
+  ansible.builtin.file:
+    path: "{{ ir_emitter_cache_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check whether the cache directory exists yet
+  ansible.builtin.stat:
+    path: "{{ ir_emitter_cache_dir }}"
+  register: ir_emitter_cache_stat
+
+- name: Fetch the pinned release
+  ansible.builtin.get_url:
+    url: >-
+      https://github.com/EmixamPP/linux-enable-ir-emitter/releases/download/{{
+      ir_emitter_tag }}/{{ ir_emitter_asset }}
+    dest: "{{ ir_emitter_cache_dir }}/{{ ir_emitter_asset }}"
+    checksum: "sha256:{{ ir_emitter_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: ir_emitter_cache_stat.stat.exists
+
+- name: Create the unpack directory
+  ansible.builtin.file:
+    path: "{{ ir_emitter_cache_dir }}/{{ ir_emitter_tag }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check the release is on disk
+  ansible.builtin.stat:
+    path: "{{ ir_emitter_cache_dir }}/{{ ir_emitter_asset }}"
+  register: ir_emitter_tarball_stat
+
+- name: Unpack the release
+  ansible.builtin.unarchive:
+    src: "{{ ir_emitter_cache_dir }}/{{ ir_emitter_asset }}"
+    dest: "{{ ir_emitter_cache_dir }}/{{ ir_emitter_tag }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "{{ ir_emitter_cache_dir }}/{{ ir_emitter_tag }}/linux-enable-ir-emitter"
+  when: ir_emitter_tarball_stat.stat.exists
+
+- name: Check the unpacked binary
+  ansible.builtin.stat:
+    path: "{{ ir_emitter_cache_dir }}/{{ ir_emitter_tag }}/linux-enable-ir-emitter"
+  register: ir_emitter_unpacked
+
+# Root-owned and not user-writable: PAM executes it.
+- name: Install the binary
+  ansible.builtin.copy:
+    src: "{{ ir_emitter_cache_dir }}/{{ ir_emitter_tag }}/linux-enable-ir-emitter"
+    dest: "{{ ir_emitter_bin }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  when: ir_emitter_unpacked.stat.exists
+
+- name: Resolve the user's home
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ ir_emitter_user }}"
+  become: false
+
+- name: Check for the user's emitter configuration
+  ansible.builtin.stat:
+    path: "{{ ansible_facts.getent_passwd[ir_emitter_user][4] }}/{{ ir_emitter_user_config_rel }}"
+  register: ir_emitter_user_config_stat
+  become: false
+
+- name: Publish a root-owned copy of the emitter configuration
+  ansible.builtin.copy:
+    src: "{{ ansible_facts.getent_passwd[ir_emitter_user][4] }}/{{ ir_emitter_user_config_rel }}"
+    dest: "{{ ir_emitter_system_config }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  when: ir_emitter_user_config_stat.stat.exists
+
+- name: Verify the binary is the pinned version
+  when: not ansible_check_mode
+  block:
+    - name: Read the version
+      ansible.builtin.command: "{{ ir_emitter_bin }} --version"
+      register: ir_emitter_version
+      changed_when: false
+      become: false
+
+    - name: Assert the version
+      ansible.builtin.assert:
+        that: ir_emitter_version.stdout | trim == 'linux-enable-ir-emitter ' ~ ir_emitter_version_string
+        fail_msg: "{{ ir_emitter_bin }} reports '{{ ir_emitter_version.stdout }}'."
+
+- name: Say whether the emitter is configured
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Emitter configuration published to ' ~ ir_emitter_system_config
+         if ir_emitter_user_config_stat.stat.exists else
+         'NOT CONFIGURED: run `linux-enable-ir-emitter configure` as '
+         ~ ir_emitter_user ~ ', then re-run this step.' }}

@@ -1,0 +1,31 @@
+# {{ ansible_managed }}
+# Hermes Agent on quantum. Re-written by `make hermes`; local edits are reverted.
+# Every model call goes to the sovereign gateway: claude-* leaves the host
+# tokenized, everything else is served by Ollama. The fence enforces this
+# whatever this file says.
+model:
+  default: "{{ hermes_model }}"
+  provider: custom
+  base_url: "{{ hermes_gateway_url }}"
+  api_key: "none"
+  context_length: {{ hermes_model_context }}
+
+providers:
+  sovereign:
+    api: "{{ hermes_gateway_url }}"
+    models:
+      "{{ hermes_model }}": {context_length: {{ hermes_model_context }}}
+      "{{ hermes_aux_text_model }}": {context_length: {{ default_chat_context }}}
+      "{{ hermes_aux_vision_model }}": {context_length: {{ default_chat_context }}}
+
+# Auxiliary work stays on the host (local models through the gateway).
+auxiliary:
+  compression: {provider: custom, base_url: "{{ hermes_gateway_url }}", model: "{{ hermes_aux_text_model }}"}
+  web_extract: {provider: custom, base_url: "{{ hermes_gateway_url }}", model: "{{ hermes_aux_text_model }}"}
+  vision: {provider: custom, base_url: "{{ hermes_gateway_url }}", model: "{{ hermes_aux_vision_model }}"}
+
+agent:
+  disabled_toolsets: {{ hermes_disabled_toolsets | to_json }}
+
+terminal:
+  backend: local          # inside the hermes-run sandbox; no container engine

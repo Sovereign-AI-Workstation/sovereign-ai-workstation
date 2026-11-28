@@ -1,0 +1,32 @@
+# bluetooth-resume.service — restart bluetoothd after resume from sleep.
+#
+# Deployed from src/bluetooth-hid/ by ../sovereign-workstation-setup/bluetooth-hid.yml.
+# Target: /etc/systemd/system/bluetooth-resume.service
+#
+# Why: after S3 the controller can come back without usable state. On the
+# Realtek RTL8761B (Asus BT500) this is expected rather than exceptional: the
+# dongle carries no onboard firmware, btusb downloads it at probe, and a
+# controller that returns in ROM mode is not recovered by restarting
+# bluetoothd alone. Observed 2026-09-25: HID reconnect took minutes, with
+# "Host is down (112)" and "Failed to set mode: Authentication Failed (0x05)".
+#
+# Escalation, if a plain restart proves insufficient: BLUETOOTH_RESUME_RELOAD_MODULE
+# in /etc/default/bluetooth-resume forces a btusb unload/reload so the firmware
+# is downloaded again. Off by default — it is the heavier action.
+#
+# Ordering: units that are WantedBy= a sleep target and After= it run on the
+# way back up, not on the way down. That is the intended behaviour here.
+
+[Unit]
+Description=Restart Bluetooth after resume from sleep
+Documentation=file:///srv/projects/second-brain/Sovereign%20AI%20Workstation/src/bluetooth-hid/README.md
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+EnvironmentFile=-/etc/default/bluetooth-resume
+ExecStart=/usr/local/sbin/bluetooth-resume.sh
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

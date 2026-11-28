@@ -1,0 +1,11 @@
+---
+- name: Pre-flight
+  ansible.builtin.import_tasks: preflight.yml
+  tags: [preflight]
+
+- name: Converge
+  ansible.builtin.import_tasks: converge.yml
+
+- name: Verify
+  ansible.builtin.import_tasks: verify.yml
+  tags: [verify]

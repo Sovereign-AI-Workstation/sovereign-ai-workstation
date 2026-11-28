@@ -1,0 +1,216 @@
+---
+# Live checks. Most read the running system, so they are skipped in check mode
+# on a host where libvirt is not installed yet.
+- name: Verify (live)
+  when: not (ansible_check_mode and libvirt_missing | length > 0)
+  block:
+    - name: Read libvirt and QEMU versions
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", version]
+      register: libvirt_v
+      changed_when: false
+      check_mode: false
+
+    - name: Read unit enablement
+      ansible.builtin.command:
+        argv: "{{ ['systemctl', 'is-enabled', 'libvirtd.service', 'libvirt-guests.service'] + libvirt_masked_units }}"
+      register: libvirt_enabled
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read socket activity
+      ansible.builtin.command:
+        argv: [systemctl, is-active, libvirtd.socket, virtlogd.socket]
+      register: libvirt_active
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Require libvirtd enabled, its sockets active, remote sockets masked
+      ansible.builtin.assert:
+        that:
+          - libvirt_enabled.stdout_lines == ['enabled', 'enabled'] + (['masked'] * (libvirt_masked_units | length))
+          - libvirt_active.stdout_lines == ['active', 'active']
+        fail_msg: >-
+          is-enabled libvirtd/libvirt-guests/{{ libvirt_masked_units | join('/') }}: {{ libvirt_enabled.stdout_lines }};
+          is-active libvirtd.socket/virtlogd.socket: {{ libvirt_active.stdout_lines }}
+        quiet: true
+
+    - name: Read TCP/UDP listeners of libvirtd and dnsmasq
+      ansible.builtin.command:
+        argv: [ss, -Htulnp]
+      register: libvirt_ss
+      changed_when: false
+      check_mode: false
+
+    - name: Require no network listener from libvirtd, and none from dnsmasq unless the NAT network is declared
+      ansible.builtin.assert:
+        that:
+          - libvirt_ss.stdout_lines | select('search', '"libvirtd"') | list | length == 0
+          - libvirt_default_network | bool or (libvirt_ss.stdout_lines | select('search', '"dnsmasq"') | list | length == 0)
+        fail_msg: "{{ libvirt_ss.stdout_lines | select('search', 'libvirtd|dnsmasq') | join(' || ') }}"
+        quiet: true
+
+    - name: Read qemu.conf graphics listen settings
+      ansible.builtin.command:
+        argv: [grep, -E, '^\s*(vnc|spice)_listen\s*=', /etc/libvirt/qemu.conf]
+      register: libvirt_qemu_listen
+      changed_when: false
+      failed_when: libvirt_qemu_listen.rc not in [0, 1]
+      check_mode: false
+
+    - name: Require VNC/SPICE to stay on loopback (unset = 127.0.0.1)
+      ansible.builtin.assert:
+        that: libvirt_qemu_listen.stdout_lines | reject('search', '"127\.0\.0\.1"') | list | length == 0
+        fail_msg: "qemu.conf: {{ libvirt_qemu_listen.stdout_lines | join(' | ') }}"
+        quiet: true
+
+    - name: Read the socket and auth settings
+      ansible.builtin.stat:
+        path: /run/libvirt/libvirt-sock
+      register: libvirt_sock
+
+    - name: Read auth_unix_rw
+      ansible.builtin.command:
+        argv: [grep, -E, '^auth_unix_rw\s*=', /etc/libvirt/libvirtd.conf]
+      register: libvirt_auth
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the libvirt group
+      ansible.builtin.getent:
+        database: group
+        key: libvirt
+      check_mode: false
+
+    - name: Require the declared access model
+      ansible.builtin.assert:
+        that: >-
+          (libvirt_access == 'polkit' and libvirt_sock.stat.mode == '0666'
+           and libvirt_auth.stdout is search('"polkit"') and admin_user not in libvirt_members)
+          or
+          (libvirt_access == 'group' and libvirt_sock.stat.mode == '0660'
+           and libvirt_sock.stat.gr_name == 'libvirt' and admin_user in libvirt_members)
+        fail_msg: >-
+          libvirt_access={{ libvirt_access }} but libvirt-sock is {{ libvirt_sock.stat.mode | default('missing') }}
+          {{ libvirt_sock.stat.pw_name | default('') }}:{{ libvirt_sock.stat.gr_name | default('') }},
+          {{ libvirt_auth.stdout | default('auth_unix_rw unset') }}, libvirt members {{ libvirt_members }}.
+          After a libvirt upgrade the package re-adds sudo members to the group: re-run the role.
+        quiet: true
+      vars:
+        libvirt_members: "{{ ansible_facts.getent_group.libvirt[2] | split(',') | reject('equalto', '') | list }}"
+
+    - name: Ask polkit, without interaction, whether admin_user may manage libvirt
+      # pkcheck never shows a dialog: no --allow-user-interaction. rc 0 = allowed
+      # outright (group), rc 2 = needs authentication (polkit: auth_admin_keep).
+      # The earlier systemd-run probe made polkit prompt on the desktop, because
+      # polkit maps a session-less process of a user to that user's display session.
+      become: false
+      ansible.builtin.shell: exec pkcheck --action-id org.libvirt.unix.manage --process $$
+      register: libvirt_pkcheck
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Require polkit to demand authentication (polkit) or allow outright (group)
+      ansible.builtin.assert:
+        that: >-
+          (libvirt_access == 'polkit' and libvirt_pkcheck.rc == 2)
+          or (libvirt_access == 'group' and libvirt_pkcheck.rc == 0)
+        fail_msg: "pkcheck rc={{ libvirt_pkcheck.rc }}: {{ libvirt_pkcheck.stderr | default('') }} {{ libvirt_pkcheck.stdout | default('') }}"
+        quiet: true
+
+    - name: Read the pools
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", pool-info, "{{ item.name }}"]
+      register: libvirt_pool_state
+      loop: "{{ libvirt_pools }}"
+      loop_control: {label: "{{ item.name }}"}
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the pool targets
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", pool-dumpxml, "{{ item.name }}"]
+      register: libvirt_pool_target
+      loop: "{{ libvirt_pools }}"
+      loop_control: {label: "{{ item.name }}"}
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Require every pool running, autostarted and on vm
+      ansible.builtin.assert:
+        that:
+          - item.0.stdout is search('State:\s+running')
+          - item.0.stdout is search('Autostart:\s+yes')
+          - item.1.stdout is search('<path>' ~ item.2.path ~ '</path>')
+        fail_msg: "Pool {{ item.2.name }}: {{ item.0.stdout_lines | default([]) | join(' | ') }}"
+        quiet: true
+      loop: "{{ libvirt_pool_state.results | zip(libvirt_pool_target.results, libvirt_pools) | list }}"
+      loop_control: {label: "{{ item.2.name }}"}
+
+    - name: Read the default network
+      ansible.builtin.command:
+        argv: [virsh, -c, "{{ libvirt_uri }}", net-info, default]
+      register: libvirt_net_v
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Require the default network to match the declaration
+      ansible.builtin.assert:
+        that: >-
+          (libvirt_default_network | bool and libvirt_net_v.stdout is search('Active:\\s+yes')
+           and libvirt_net_v.stdout is search('Autostart:\\s+yes'))
+          or
+          (not libvirt_default_network | bool and (libvirt_net_v.rc != 0
+           or (libvirt_net_v.stdout is search('Active:\\s+no') and libvirt_net_v.stdout is search('Autostart:\\s+no'))))
+        fail_msg: "libvirt_default_network={{ libvirt_default_network }}: {{ libvirt_net_v.stdout_lines | default([]) | join(' | ') }}"
+        quiet: true
+
+    - name: Read net.ipv4.ip_forward
+      ansible.builtin.slurp:
+        src: /proc/sys/net/ipv4/ip_forward
+      register: libvirt_ipfwd
+
+    - name: Check the Secure Boot firmware is installed
+      ansible.builtin.stat:
+        path: /usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+      register: libvirt_ovmf
+
+    - name: Read the backup timer and the newest set per guest
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "timer: $(systemctl is-enabled libvirt-guest-backup.timer 2>&1)/$(systemctl is-active libvirt-guest-backup.timer 2>&1)"
+        for g in $(virsh -q -c {{ libvirt_uri }} list --all --persistent --name); do
+          last=$(find {{ libvirt_backup_dir }}/"$g" -mindepth 1 -maxdepth 1 -type d -name '2*' 2>/dev/null | sort | tail -1)
+          echo "$g: ${last:+$(basename "$last")}${last:-NO BACKUP YET}"
+        done
+      args: {executable: /bin/bash}
+      register: libvirt_backup_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Require the backup timer to match libvirt_backup_enabled
+      ansible.builtin.assert:
+        that: >-
+          (libvirt_backup_enabled | bool and libvirt_backup_state.stdout_lines[0] == 'timer: enabled/active')
+          or (not libvirt_backup_enabled | bool)
+        fail_msg: "{{ libvirt_backup_state.stdout_lines | default(['no output']) | first }}"
+        quiet: true
+
+    - name: Report
+      ansible.builtin.debug:
+        msg:
+          - "{{ libvirt_v.stdout_lines | select('search', 'Using|Running') | join(' | ') }}"
+          - "access: {{ libvirt_access }}; libvirt-sock {{ libvirt_sock.stat.mode }} {{ libvirt_sock.stat.pw_name }}:{{ libvirt_sock.stat.gr_name }}; polkit for {{ admin_user }}: {{ {0: 'allowed', 2: 'authentication required'}[libvirt_pkcheck.rc] | default('rc ' ~ libvirt_pkcheck.rc) }}"
+          - "pools: {{ libvirt_pools | map(attribute='name') | zip(libvirt_pools | map(attribute='path')) | map('join', ' -> ') | join(', ') }}"
+          - "default network: {{ 'on (declared exception)' if libvirt_default_network | bool else 'off' }}; net.ipv4.ip_forward={{ libvirt_ipfwd.content | b64decode | trim }}{{ ' (left at 1 by an earlier libvirt start; resets at reboot)' if (not libvirt_default_network | bool and (libvirt_ipfwd.content | b64decode | trim) == '1') else '' }}"
+          - "OVMF Secure Boot: {{ 'present' if libvirt_ovmf.stat.exists else 'MISSING' }}"
+          - "backup ({{ libvirt_backup_dir }}, guests backed up only while shut off): {{ libvirt_backup_state.stdout_lines | default([]) | join('; ') }}"
+          - "Guests: put disks in pool default, ISOs in {{ (libvirt_pools | selectattr('name', 'equalto', 'iso') | first).path }}, and use a passt NIC (Network source: Usermode, backend passt) unless libvirt_default_network is declared."

@@ -1,0 +1,16 @@
+---
+# ROCm per AMD's quick-start, with an enforce-mode AppArmor profile for every
+# binary it ships. GUARDED: it can change the ROCm version, moves /opt/rocm
+# aside (H15) when told to, and confines the tools ai-power-control uses.
+#
+#   sudo -v && ansible-playbook --check --diff playbooks/rocm.yml
+#   ansible-playbook -K --diff playbooks/rocm.yml \
+#     -e rocm_allow_upgrade=true -e rocm_fix_opt_rocm=true   # first run only
+#
+# Smoke tests (rocminfo, rocm_agent_enumerator, rocm-smi, amd-smi, a HIP
+# kernel built with hipcc) run under the enforced profiles on every run.
+- name: ROCm and its AppArmor profiles
+  hosts: quantum
+  roles:
+    - role: rocm
+      tags: [rocm]

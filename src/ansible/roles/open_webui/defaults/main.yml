@@ -1,0 +1,9 @@
+---
+# Open WebUI (slim image: no baked sentence-transformers, embeddings come from
+# Ollama). Status: UNTESTED on quantum.
+open_webui_data: "{{ apps_data_root }}/open-webui"
+open_webui_secret_file: "~{{ admin_user }}/.config/sovereign-stack/credentials/open-webui.secret-key"
+open_webui_url: https://openwebui.sovereign.local
+# The first account to sign up becomes admin; later sign-ups wait as
+# "pending". Set false once your account exists.
+open_webui_enable_signup: true

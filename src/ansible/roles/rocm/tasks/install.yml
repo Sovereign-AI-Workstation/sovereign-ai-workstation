@@ -1,0 +1,223 @@
+---
+# dkms is not installed yet on a fresh host: amdgpu-install pulls it in below,
+# so its config directory does not exist when this drop-in is written
+# (2026-10-18 reinstall). Created here; the dkms package adopts it.
+- name: DKMS framework drop-in directory
+  ansible.builtin.file:
+    path: /etc/dkms/framework.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Cap DKMS build parallelism
+  ansible.builtin.copy:
+    dest: /etc/dkms/framework.conf.d/sovereign.conf
+    content: "parallel_jobs={{ rocm_dkms_parallel_jobs }}\n"
+    mode: "0644"
+
+- name: Install as declared
+  when: rocm_needs_install | bool
+  block:
+    - name: Fetch amdgpu-install {{ rocm_driver_release }}
+      ansible.builtin.get_url:
+        url: "{{ rocm_driver_install_url }}"
+        dest: "/var/cache/apt/archives/{{ rocm_driver_install_url | basename }}"
+        checksum: "sha256:{{ rocm_driver_install_sha256 }}"
+        mode: "0644"
+
+    - name: Install amdgpu-install (quick-start step 1)
+      ansible.builtin.apt:
+        deb: "/var/cache/apt/archives/{{ rocm_driver_install_url | basename }}"
+        update_cache: true
+      when: not ansible_check_mode
+
+    - name: Show the plan (amdgpu-install --dryrun)
+      ansible.builtin.command:
+        argv: >-
+          {{ ['amdgpu-install', '--dryrun', '--usecase=' ~ (rocm_usecases | join(',')),
+              '--gfxversion=' ~ rocm_gfxversion]
+             + ([] if rocm_dkms | bool else ['--no-dkms']) }}
+      register: rocm_plan
+      changed_when: false
+      check_mode: false
+      failed_when: false
+      when: rocm_pkgs['amdgpu-install'] is defined or not ansible_check_mode
+
+    - name: Print the plan
+      ansible.builtin.debug:
+        var: rocm_plan.stdout_lines
+      when: rocm_plan.stdout_lines is defined
+
+    - name: Run amdgpu-install (quick-start step 2; progress in {{ rocm_log }})
+      # Unrecognised options are passed to apt-get, so -y makes it unattended;
+      # noninteractive debconf and needrestart's list mode keep it so.
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail;
+          systemd-run --unit=sovereign-amdgpu-install --collect --wait --pipe --quiet
+          -E DEBIAN_FRONTEND=noninteractive -E NEEDRESTART_MODE=l
+          amdgpu-install -y --usecase={{ rocm_usecases | join(',') }} --gfxversion={{ rocm_gfxversion }}{{ '' if rocm_dkms | bool else ' --no-dkms' }}
+          2>&1 | tee -a {{ rocm_log }}
+      register: rocm_amdgpu_install
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Record the installed declaration
+      ansible.builtin.copy:
+        dest: "{{ rocm_state_file }}"
+        content: "{{ rocm_declared | trim }} state=done\n"
+        mode: "0644"
+      when: not ansible_check_mode
+
+- name: Install the headers meta package and acl
+  ansible.builtin.apt:
+    name: "{{ rocm_extra_packages + ['linux-headers-' ~ ansible_kernel] }}"
+    state: present
+
+- name: Put the admin user in the GPU device groups
+  ansible.builtin.user:
+    name: "{{ admin_user }}"
+    groups: "{{ rocm_device_groups }}"
+    append: true
+
+# The reboot check: amdgpu must be built for EVERY installed kernel, or the
+# next boot into a new kernel silently falls back to the in-kernel driver.
+# Kernels that can actually boot: a vmlinuz in /boot. Leftover /lib/modules
+# directories of removed kernels (7.0.0-14, -31 on 2026-10-04) do not count.
+- name: List bootable kernels
+  ansible.builtin.find:
+    paths: /boot
+    patterns: "vmlinuz-*-generic"
+  register: rocm_kernels
+
+- name: Read DKMS state for amdgpu
+  ansible.builtin.command:
+    argv: [dkms, status, amdgpu]
+  register: rocm_dkms
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Assert amdgpu is built for every installed kernel
+  ansible.builtin.assert:
+    that: _missing | length == 0
+    fail_msg: >-
+      amdgpu-dkms is not built for: {{ _missing | join(', ') }}. Booting one of those
+      kernels drops to the in-kernel driver. Before rebooting: sudo dkms autoinstall -k <kernel>
+    quiet: true
+  vars:
+    _built: >-
+      {{ rocm_dkms.stdout_lines | select('search', ': installed')
+         | map('regex_replace', '^[^,]+, ([^,]+),.*$', '\1') | list }}
+    _missing: >-
+      {{ rocm_kernels.files | map(attribute='path') | map('basename')
+         | map('regex_replace', '^vmlinuz-', '') | reject('in', _built) | list }}
+  when: not ansible_check_mode and rocm_dkms | bool
+
+
+# rocm_dkms: false. Purge amdgpu-dkms (DKMS restores the in-tree module it moved
+# to /var/lib/dkms/amdgpu/original_module/<kernel>/ on removal), then prove every
+# bootable kernel resolves amdgpu from kernel/drivers before the reboot that the
+# Makefile's --reboot step performs. A kernel without the file gets its
+# linux-modules package reinstalled; booting without amdgpu means no display.
+- name: In-tree amdgpu driver
+  when: not rocm_dkms | bool
+  block:
+    - name: Purge amdgpu-dkms (progress in {{ rocm_log }})
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail;
+          systemd-run --unit=sovereign-amdgpu-dkms-purge --collect --wait --pipe --quiet
+          -E DEBIAN_FRONTEND=noninteractive -E NEEDRESTART_MODE=l
+          apt-get purge -y amdgpu-dkms 2>&1 | tee -a {{ rocm_log }}
+      register: rocm_dkms_purge
+      changed_when: true
+      when: rocm_pkgs['amdgpu-dkms'] is defined and not ansible_check_mode
+
+    - name: Report the pending purge (check mode)
+      ansible.builtin.debug:
+        msg: "amdgpu-dkms {{ rocm_pkgs['amdgpu-dkms'] }} would be purged; in-tree amdgpu after reboot"
+      changed_when: true
+      when: rocm_pkgs['amdgpu-dkms'] is defined and ansible_check_mode
+
+    - name: Find the in-tree amdgpu module per bootable kernel
+      ansible.builtin.stat:
+        path: "/lib/modules/{{ item | basename | regex_replace('^vmlinuz-', '') }}/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.zst"
+      loop: "{{ rocm_kernels.files | map(attribute='path') | list }}"
+      register: rocm_intree
+      when: not ansible_check_mode
+
+    - name: Reinstall linux-modules for kernels missing the in-tree amdgpu
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail;
+          systemd-run --unit=sovereign-linux-modules-reinstall --collect --wait --pipe --quiet
+          -E DEBIAN_FRONTEND=noninteractive -E NEEDRESTART_MODE=l
+          apt-get install --reinstall -y {{ _missing | map('regex_replace', '^', 'linux-modules-') | join(' ') }}
+          2>&1 | tee -a {{ rocm_log }}
+      vars:
+        _missing: >-
+          {{ rocm_intree.results | rejectattr('stat.exists') | map(attribute='item') | map('basename')
+             | map('regex_replace', '^vmlinuz-', '') | list }}
+      when: not ansible_check_mode and _missing | length > 0
+      changed_when: true
+
+    - name: Rebuild the initramfs for every kernel
+      ansible.builtin.command:
+        argv: [update-initramfs, -u, -k, all]
+      when: rocm_dkms_purge is changed
+      changed_when: true
+
+    - name: Assert every bootable kernel resolves amdgpu in-tree
+      ansible.builtin.command:
+        argv: [modinfo, -k, "{{ item | basename | regex_replace('^vmlinuz-', '') }}", -n, amdgpu]
+      loop: "{{ rocm_kernels.files | map(attribute='path') | list }}"
+      register: rocm_modpath
+      changed_when: false
+      failed_when: >-
+        rocm_modpath.rc != 0 or '/kernel/drivers/gpu/drm/amd/amdgpu/' not in rocm_modpath.stdout
+      when: not ansible_check_mode
+
+- name: Resolve the ROCm tree
+  ansible.builtin.command:
+    argv: [readlink, -f, "/opt/rocm/core-{{ rocm_major }}"]
+  register: rocm_tree
+  changed_when: false
+  # Check mode on a host without ROCm (the 2026-10 reinstall): the install
+  # above was only planned, so the tree does not exist yet. Fail on apply only.
+  failed_when: rocm_tree.rc != 0 and not ansible_check_mode
+  check_mode: false
+  # Read-only, and always: the profiles (rocm-apparmor) and the smoke test
+  # (rocm-verify) are rendered and run from this path, so any scoped run such
+  # as `--tags rocm-apparmor` needs it (2026-10-16).
+  tags: [always]
+
+# Nothing after this can be planned without the tree: the profiles are
+# generated from its bin/ and the smoke test runs from it. Stop the plan here
+# and say so rather than render profiles from an empty inventory. bin/converge
+# still asks before applying a guarded step.
+- name: Note that the profiles and smoke test cannot be planned yet
+  ansible.builtin.debug:
+    msg: >-
+      check mode: /opt/rocm/core-{{ rocm_major }} does not exist yet, so the
+      AppArmor profiles and the smoke test cannot be planned. They run on apply.
+  when: ansible_check_mode and rocm_tree.rc != 0
+  tags: [always]
+
+- name: Stop planning this host until ROCm is installed
+  ansible.builtin.meta: end_host
+  when: ansible_check_mode and rocm_tree.rc != 0
+  tags: [always]
+
+- name: Link the ROCm tools onto PATH (cron, units, ai-power-control)
+  ansible.builtin.file:
+    src: "{{ rocm_tree.stdout }}/bin/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+    force: false
+  loop: "{{ rocm_path_tools }}"
+  when: not ansible_check_mode

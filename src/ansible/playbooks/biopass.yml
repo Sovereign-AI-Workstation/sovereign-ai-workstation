@@ -1,0 +1,62 @@
+---
+# GUARDED: edits /etc/pam.d. Never part of site.yml.
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/biopass.yml -e confirm_apply=true
+#   ansible-playbook playbooks/biopass.yml -e confirm_apply=true
+#   (or: make biopass)
+#
+# Rollback:
+#   ansible-playbook playbooks/biopass.yml -e confirm_apply=true -e biopass_state=absent
+#
+# Biopass (TickLabVN/biopass) adds face and fingerprint authentication through a
+# PAM module. Scope is the KDE screen locker by default and the role refuses
+# sudo, su, polkit and sshd unless biopass_accept_root_escalation_risk is set:
+# upstream reads the authentication policy and the model paths from the user's
+# own home, so in a root-run stack it lets the user grant themselves root.
+# Risk Register §16; Automation/biopass-install-runbook.md.
+#
+# Not a boundary service: it carries nothing to a cloud model and opens no port.
+# Status: UNTESTED on quantum.
+- name: Biopass face authentication
+  hosts: quantum
+  # Facts unprivileged, for the same reason as playbooks/openlinkhub.yml: an
+  # expired sudo timestamp otherwise fails at "Gathering Facts" with no hint.
+  # The role also needs the facts of the invoking user, not root's.
+  gather_facts: false
+
+  pre_tasks:
+    - name: Gather facts without escalation
+      ansible.builtin.setup:
+      become: false
+      tags: [always]
+
+    - name: Check for cached sudo credentials
+      ansible.builtin.command: sudo -n true
+      become: false
+      register: biopass_sudo
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Assert sudo credentials are cached
+      ansible.builtin.assert:
+        that: biopass_sudo.rc == 0
+        fail_msg: >-
+          sudo has no cached credentials. Run `sudo -v` in this shell and start
+          the playbook again within 15 minutes (sudo-rs; see ansible.cfg).
+      tags: [always]
+
+    - name: Refuse to write without an explicit go-ahead
+      ansible.builtin.assert:
+        that: confirm_apply | default(false) | bool
+        fail_msg: >-
+          Re-run with -e confirm_apply=true. This playbook edits /etc/pam.d;
+          --check --diff first.
+      when: not ansible_check_mode
+      tags: [always]
+
+  roles:
+    - role: biopass
+      tags: [biopass, pam, auth]

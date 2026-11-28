@@ -1,0 +1,487 @@
+#!/usr/bin/python3 -I
+"""openclaw-drift-pack: deterministic input for the quantum-drift-report job.
+
+ADR-0001 A11. Compares what the handbook chapters (00_ to 09_) state about
+ports, filesystems, versions, unit users, RAM and GPU power with what
+inventory/host_vars/quantum.yml and the rest of src/ansible declare, and
+writes one compact Markdown file for the agent to judge. No model is
+involved here: every file:line in the pack comes from this script, so the
+agent never has to search the vault or guess file names, and its 32k
+context holds the whole pack.
+
+Runs as the openclaw user from openclaw-prep.service (no network, read-only
+vault). Reads only; writes --out atomically.
+
+Usage: openclaw-drift-pack --vault DIR --out FILE [--display-prefix P] [--max-chars N]
+Status: tested on quantum 2026-10-15 (first version); the port-reassigned,
+unit-replaced and compose-header changes tested the same day in Claude's
+sandbox against files staged from quantum.
+"""
+import argparse
+import datetime as dt
+import os
+import re
+import sys
+import tempfile
+
+import yaml
+
+CHAPTER_DIR = "Sovereign AI Workstation Handbook"
+HOST_VARS = "src/ansible/inventory/host_vars/quantum.yml"
+ANSIBLE_DIR = "src/ansible"
+COMPOSE = "src/compose/sovereign-stack.yml"   # its header outranks the handbook
+SKIP_DIRS = {"_superseded", "collections", ".git", "__pycache__", "node_modules"}
+SKIP_SUFFIXES = (".bak", "~", ".md", ".json", ".lock", ".tar.gz", ".png", ".jpg", ".pdf")
+TEXT_SUFFIXES = (".yml", ".yaml", ".j2", ".cfg", ".sh", ".py", ".service", ".conf", ".ini", "")
+
+# Words that name the owner of a port in prose. Keys are host_vars ports.* keys.
+PORT_ALIASES = {
+    "lm_studio": ["lm studio", "lmstudio", "lm-studio"],
+    "gateway": ["sovereign-ai-gateway", "ai gateway", "bifrost"],
+    "llm_hasher": ["llm-hasher", "llm_hasher", "hasher"],
+    "caddy_https": ["caddy"],
+    "caddy_admin": ["caddy admin"],
+    "step_ca": ["step-ca", "step ca"],
+    "presidio_analyzer": ["presidio analyzer", "presidio-analyzer"],
+    "presidio_anonymizer": ["presidio anonymizer", "presidio-anonymizer"],
+    "open_webui": ["open webui", "open-webui", "openwebui"],
+    "open_notebook": ["open notebook", "open-notebook"],
+}
+
+VERSION_PATTERNS = {
+    "ROCm": r"\bROCm\s+v?(\d+\.\d+(?:\.[0-9x]+)?)",
+    "amdgpu-install": r"amdgpu-install[/_ ]v?(\d+\.\d+(?:\.\d+)?)",
+    "Kubuntu": r"\bK?ubuntu\s+(\d{2}\.\d{2})\b",
+    "Ubuntu codename": r"\b(noble|oracular|plucky|questing|resolute)\b",
+    "Ollama": r"\bollama[\s:/_-]+v?(\d+\.\d+\.\d+)",
+    "Node": r"\bnode(?:\.js)?[\s_-]+v?(\d+\.\d+\.\d+)",
+    "OpenClaw": r"\bopenclaw[\s@:_-]+v?(20\d\d\.\d+\.\d+)",
+    "Caddy": r"\bcaddy[\s:_-]+v?(\d+\.\d+\.\d+)",
+    "step-ca": r"\bstep-ca[\s:_-]+v?(\d+\.\d+\.\d+)",
+    "Tetragon": r"\btetragon[\s:_-]+v?(\d+\.\d+\.\d+)",
+    "Podman": r"\bpodman\s+v?(\d+\.\d+(?:\.\d+)?)",
+}
+
+FSTYPES = r"\b(ext4|ntfs3|ntfs|xfs|btrfs|vfat|exfat)\b"
+PATH_RE = re.compile(r"(?<![\w.~/-])(/(?:etc|srv|var|opt|usr|home|run|boot)(?:/[\w.@%+-]+)+)")
+HOSTPORT_RE = re.compile(r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:local|lan))\s*:\s*(\d{2,5})\b", re.I)
+WORDPORT_RE = re.compile(r"(?:\bport|_PORT)\s*[:=]?\s*\"?(\d{2,5})\b", re.I)
+UNIT_RE = re.compile(r"/etc/systemd/system/([\w@.-]+)\.service")
+RAM_RE = re.compile(r"(\d{2,3})\s*GB\b[^|\n]{0,25}?\b(?:DDR\d|RAM)\b|\b(?:RAM|system memory)\b[^|\n]{0,30}?(\d{2,3})\s*GB\b", re.I)
+WATT_RE = re.compile(r"\b(\d{3})\s*W\b")
+
+
+def clip(s, n=110):
+    s = " ".join(s.strip().split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read().splitlines()
+
+
+class Chapter:
+    """A chapter's lines, each tagged with its heading and Superseded state."""
+
+    def __init__(self, path, short):
+        self.path, self.short = path, short
+        self.lines = read_lines(path)
+        self.superseded, self.heading = [], []
+        sup, head = False, ""
+        for line in self.lines:
+            if line.lstrip().startswith("#") and not line.startswith("#!"):
+                # A heading ends the previous section's Superseded note. Lines
+                # starting with '#' inside code blocks are comments, not headings.
+                if re.match(r"^#{1,6}\s", line) and not self._in_fence(len(self.superseded)):
+                    sup, head = False, line.lstrip("# ").strip()
+            if re.match(r"^\s*>\s*\*\*Superseded", line):
+                sup = True
+            self.superseded.append(sup)
+            self.heading.append(head)
+
+    def _in_fence(self, idx):
+        return sum(1 for l in self.lines[:idx] if l.lstrip().startswith("```")) % 2 == 1
+
+    def iter(self):
+        for i, line in enumerate(self.lines, 1):
+            yield i, line, self.superseded[i - 1]
+
+
+def hv_line(hv_lines, key, value=None):
+    """Line number of `key:` (optionally with value) in host_vars."""
+    pat = re.compile(r"^\s*-?\s*%s:\s*%s" % (re.escape(key), re.escape(str(value)) if value is not None else ""))
+    for i, line in enumerate(hv_lines, 1):
+        if pat.search(line):
+            return i
+    return None
+
+
+def load_compose_header(path):
+    """Port map and 'not here' notes from the compose file's comment header.
+
+    Returns ({port: (owner, line)}, {name: (reason, line)}). Missing file: empty.
+    """
+    ports, absent = {}, {}
+    try:
+        lines = read_lines(path)
+    except OSError:
+        return ports, absent
+    last = None
+    for i, line in enumerate(lines, 1):
+        if not line.startswith("#"):
+            break
+        m = re.match(r"^#\s+(\d{2,5})(?:\s*/\s*\d+)?\s{2,}([\w./-]+)", line)
+        if m:
+            ports.setdefault(int(m.group(1)), (m.group(2), i))
+        m = re.match(r"^#\s+([a-z][\w-]+)\s{2,}(not .+)$", line)
+        if m:
+            absent[m.group(1)] = [m.group(2).strip(), i]
+            last = m.group(1)
+            continue
+        # Continuation of the previous 'not here' entry: deep indent, no new name.
+        if last and re.match(r"^#\s{20,}\S", line):
+            absent[last][0] += " " + line.lstrip("# ").strip()
+            continue
+        last = None
+    return ports, {k: tuple(v) for k, v in absent.items()}
+
+
+def load_ansible_corpus(ansible_root):
+    corpus = []  # (relpath, lines)
+    for dirpath, dirnames, filenames in os.walk(ansible_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        for name in sorted(filenames):
+            if name.endswith(SKIP_SUFFIXES) or not name.endswith(TEXT_SUFFIXES) and "." in name:
+                continue
+            p = os.path.join(dirpath, name)
+            try:
+                if os.path.getsize(p) > 512 * 1024:
+                    continue
+                corpus.append((os.path.relpath(p, ansible_root), read_lines(p)))
+            except (OSError, UnicodeError):
+                continue
+    return corpus
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--vault", required=True, help="the Sovereign AI Workstation vault directory")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--display-prefix", default="vault/Sovereign AI Workstation",
+                    help="how the agent sees --vault (relative to its workspace)")
+    ap.add_argument("--max-chars", type=int, default=24000, help="pack size cap (~6k tokens)")
+    a = ap.parse_args()
+
+    V = a.vault
+    disp = lambda rel: f"{a.display_prefix}/{rel}"
+    chap_dir = os.path.join(V, CHAPTER_DIR)
+    chapters = []
+    for name in sorted(os.listdir(chap_dir)):
+        m = re.match(r"^(0\d)_.*\.md$", name)
+        if m:
+            chapters.append(Chapter(os.path.join(chap_dir, name), "ch" + m.group(1)))
+    if not chapters:
+        sys.exit(f"no chapters 00_..09_ under {chap_dir}")
+
+    hv_path = os.path.join(V, HOST_VARS)
+    hv_lines = read_lines(hv_path)
+    hv = yaml.safe_load("\n".join(hv_lines)) or {}
+    ports = {k: int(v) for k, v in (hv.get("ports") or {}).items()}
+    by_port = {}
+    for k, v in ports.items():
+        by_port.setdefault(v, []).append(k)
+    hvref = lambda key, val=None: f"host_vars:{hv_line(hv_lines, key, val) or '?'}"
+
+    corpus = load_ansible_corpus(os.path.join(V, ANSIBLE_DIR))
+    blob = "\n".join("\n".join(lines) for _, lines in corpus)
+    compose_ports, compose_absent = load_compose_header(os.path.join(V, COMPOSE))
+    try:
+        compose_lines = read_lines(os.path.join(V, COMPOSE))
+    except OSError:
+        compose_lines = []
+    cref = lambda n: f"{COMPOSE}:{n}"
+
+    def compose_notes(low):
+        """Compose-header facts about services this line names ('not a long-running service' etc.)."""
+        out = []
+        for name, (reason, n) in compose_absent.items():
+            variants = {name, name.replace("-", " "), name.replace("sovereign-", "").replace("-", " ")}
+            if any(v in low for v in variants):
+                out.append(f"compose header: {name} is {reason} ({cref(n)})")
+        return out
+
+    def rank(rel):
+        if rel.startswith("roles/") and "/templates/" in rel:
+            return 0
+        if rel.startswith("roles/"):
+            return 1
+        return 2
+
+    ranked = sorted(corpus, key=lambda c: (rank(c[0]), c[0]))
+
+    def find_name(name):
+        """Best file:line in src/ansible or the compose file that mentions name.
+
+        Code before comments, role templates before other role files before
+        the rest of the tree.
+        """
+        for want_code in (True, False):
+            for rel, lines in ranked:
+                for j, l in enumerate(lines, 1):
+                    if name in l and (l.lstrip().startswith("#") != want_code):
+                        return f"{ANSIBLE_DIR}/{rel}:{j}"
+            for j, l in enumerate(compose_lines, 1):
+                if name in l and (l.lstrip().startswith("#") != want_code):
+                    return cref(j)
+        short = name.replace("sovereign-", "")
+        if short != name:
+            return find_name(short)
+        return None
+
+    auto_versions = {}
+    for prod, pat in VERSION_PATTERNS.items():
+        found = auto_versions[prod] = {}
+        for rel, lines in corpus:
+            for j, al in enumerate(lines, 1):
+                for am in re.finditer(pat, al, re.I):
+                    found.setdefault(am.group(1).lower(), f"{rel}:{j}")
+
+    candidates, superseded_hits, ok = [], [], 0
+
+    def add(kind, ch, ln, text, auto, note, sup):
+        item = (kind, f"{ch.short}:{ln}", clip(text), auto, note)
+        (superseded_hits if sup else candidates).append(item)
+
+    seen = set()
+    replaced_units = set()   # unit names already reported as unit-replaced
+    all_chapter_text = []
+    for ch in chapters:
+        all_chapter_text.append("\n".join(ch.lines))
+        unit_user_ctx = None  # (unit name, heading line)
+        for ln, line, sup in ch.iter():
+            low = line.lower()
+
+            # --- ports ---------------------------------------------------------
+            found = {int(m.group(1)) for m in HOSTPORT_RE.finditer(line)}
+            found |= {int(m.group(1)) for m in WORDPORT_RE.finditer(line)}
+            def hints(text):
+                h = {k for k in ports if k in text or k.replace("_", " ") in text or k.replace("_", "-") in text}
+                return h | {k for k, al in PORT_ALIASES.items() if k in ports and any(x in text for x in al)}
+            hinted = hints(low) or hints(ch.heading[ln - 1].lower())
+            for p in sorted(found):
+                if p < 20 or (ch.short, ln, p) in seen:
+                    continue
+                seen.add((ch.short, ln, p))
+                owners = by_port.get(p, [])
+                if owners and "reverse_proxy" in low:
+                    ok += 1      # a proxy line names its upstream's port, not its own
+                    continue
+                spawned = [n for n in compose_notes(low) if "not a long-running service" in n]
+                if spawned:
+                    # The compose header says this service listens on nothing.
+                    own = f"; {p} is ports.{owners[0]} ({hvref(owners[0], p)})" if owners else ""
+                    add("port-on-portless-service", ch, ln, line, spawned[0] + own,
+                        f"the chapter gives a port ({p}) to a service the automation runs without a listener", sup)
+                    continue
+                if not owners:
+                    add("port-undeclared", ch, ln, line, "no ports.* key has this value", f"port {p}", sup)
+                elif hinted and not (set(owners) & hinted):
+                    want = ", ".join(f"ports.{k}={ports[k]} ({hvref(k, ports[k])})" for k in sorted(hinted))
+                    note = f"line or heading names {', '.join(sorted(hinted))}; {p} is ports.{owners[0]}"
+                    extra = compose_notes(low)
+                    if extra:
+                        note += ". " + "; ".join(extra)
+                    add("port-mismatch", ch, ln, line, want, note, sup)
+                elif not hinted:
+                    cp = compose_ports.get(p)
+                    auto = f"ports.{owners[0]}={p} ({hvref(owners[0], p)})"
+                    if cp:
+                        auto += f"; compose header: {p} = {cp[0]} ({cref(cp[1])})"
+                    note = (f"the automation assigns {p} to {owners[0]}; this line attributes it to something "
+                            f"else. DRIFT unless the line describes {owners[0]}")
+                    extra = compose_notes(low)
+                    if extra:
+                        note += ". " + "; ".join(extra)
+                    add("port-reassigned", ch, ln, line, auto, note, sup)
+                else:
+                    ok += 1
+
+            # --- filesystems of declared mounts -------------------------------
+            for vol in hv.get("storage_volumes") or []:
+                mnt, fs = vol.get("mount"), vol.get("fstype")
+                if not mnt or mnt in ("/", "none") or not fs:
+                    continue
+                if re.search(r"(?<![\w/])" + re.escape(mnt) + r"(?![\w/.-])", line):
+                    stated = {m.group(1).lower() for m in re.finditer(FSTYPES, line, re.I)}
+                    if stated and fs.lower() not in stated:
+                        add("fstype-mismatch", ch, ln, line,
+                            f"{mnt} is {fs} ({hvref('mount', mnt)})", f"chapter says {'/'.join(sorted(stated))}", sup)
+                    elif stated:
+                        ok += 1
+
+            # --- RAM and GPU power --------------------------------------------
+            if "host_ram_gib" in hv:
+                for m in RAM_RE.finditer(line):
+                    gb = int(m.group(1) or m.group(2))
+                    if gb != int(hv["host_ram_gib"]) and gb >= 16:
+                        add("ram-mismatch", ch, ln, line, f"host_ram_gib={hv['host_ram_gib']} ({hvref('host_ram_gib')})",
+                            f"chapter says {gb} GB", sup)
+            lo, hi = hv.get("gpu_power_cap_min_w"), hv.get("gpu_power_cap_max_w")
+            # GPU only: PPT/TDC/EDC/PBO are CPU limits.
+            if lo and hi and re.search(r"gpu|power1_cap|power cap|\bcap\b|amdgpu|profile|peak", low) \
+                    and not re.search(r"\b(ppt|tdc|edc|pbo)\b", low):
+                for m in WATT_RE.finditer(line):
+                    w = int(m.group(1))
+                    if not lo <= w <= hi:
+                        add("gpu-power-out-of-range", ch, ln, line,
+                            f"cap range {lo}-{hi} W ({hvref('gpu_power_cap_min_w')})", f"{w} W", sup)
+
+            # --- versions -----------------------------------------------------
+            for prod, pat in VERSION_PATTERNS.items():
+                for m in list(re.finditer(pat, line, re.I))[:1]:   # one finding per product per line
+                    v = m.group(1).lower().rstrip(".x").rstrip(".")
+                    auto = auto_versions[prod]
+                    if not auto:
+                        continue
+                    if any(x.startswith(v) or v.startswith(x) for x in auto):
+                        ok += 1
+                        continue
+                    first = sorted(auto.items())[:3]
+                    add("version-mismatch", ch, ln, line,
+                        "; ".join(f"{prod} {x} ({where})" for x, where in first), f"chapter says {prod} {v}", sup)
+
+            # --- unit users ---------------------------------------------------
+            um = UNIT_RE.search(line)
+            if um and line.lstrip().startswith("#"):
+                unit_user_ctx = um.group(1)
+            if unit_user_ctx and line.strip().startswith("User="):
+                stated = line.strip().split("=", 1)[1]
+                tmpl = [(rel, lines) for rel, lines in corpus
+                        if os.path.basename(rel) in (f"{unit_user_ctx}.service.j2", f"{unit_user_ctx}.service")]
+                if not tmpl:
+                    where = find_name(unit_user_ctx)
+                    if where:
+                        replaced_units.add(unit_user_ctx)
+                        note = ("the service is deployed another way (container, Quadlet, spawned process); "
+                                "the chapter's unit is stale, the service is not unmanaged")
+                        extra = compose_notes(unit_user_ctx.replace("-", " "))
+                        if extra:
+                            note += ". " + "; ".join(extra)
+                        add("unit-replaced", ch, ln, line,
+                            f"no {unit_user_ctx}.service template; the name appears at {where}", note, sup)
+                    else:
+                        add("unit-unmanaged", ch, ln, line,
+                            f"no {unit_user_ctx}.service template and no mention in src/ansible or {COMPOSE}",
+                            "unit only in the chapter", sup)
+                else:
+                    rel, lines = tmpl[0]
+                    au = next(((j, l.split("=", 1)[1].strip()) for j, l in enumerate(lines, 1)
+                               if l.startswith("User=")), None)
+                    if au:
+                        val = au[1]
+                        vm = re.fullmatch(r"\{\{\s*(\w+)\s*\}\}", val)
+                        if vm:
+                            role = rel.split("/")[1] if rel.startswith("roles/") else None
+                            dpath = os.path.join(V, ANSIBLE_DIR, "roles", role or "", "defaults", "main.yml")
+                            try:
+                                d = yaml.safe_load(open(dpath, encoding="utf-8")) or {}
+                                val = str(d.get(vm.group(1), val))
+                            except (OSError, yaml.YAMLError):
+                                pass
+                        if val != stated:
+                            add("unit-user-mismatch", ch, ln, line, f"User={val} ({rel}:{au[0]})",
+                                f"chapter says User={stated}", sup)
+                        else:
+                            ok += 1
+                unit_user_ctx = None
+
+    # --- uncovered: chapter paths the automation never mentions -------------
+    path_hits = {}
+    for ch in chapters:
+        for ln, line, sup in ch.iter():
+            if sup:
+                continue
+            for m in PATH_RE.finditer(line):
+                p = m.group(1).rstrip(".,;:)")
+                if p.count("/") < 2 or p in blob:
+                    continue
+                um2 = UNIT_RE.fullmatch(p)
+                if um2 and um2.group(1) in replaced_units:
+                    continue      # already a unit-replaced candidate: deployed another way, not missing
+                path_hits.setdefault(p, f"{ch.short}:{ln}")
+    # --- undocumented: automation facts no chapter mentions ------------------
+    chapters_text = "\n".join(all_chapter_text).lower()
+    undoc_ports = [f"{k}={v}" for k, v in sorted(ports.items(), key=lambda x: x[1])
+                   if str(v) not in chapters_text]
+    roles_dir = os.path.join(V, ANSIBLE_DIR, "roles")
+    roles = sorted(d for d in os.listdir(roles_dir) if os.path.isdir(os.path.join(roles_dir, d)) and not d.startswith((".", "_")))
+    undoc_roles = [r for r in roles if r.lower() not in chapters_text and r.replace("_", "-").lower() not in chapters_text
+                   and r.replace("_", " ").lower() not in chapters_text]
+
+    # --- render --------------------------------------------------------------
+    now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    out = []
+    w = out.append
+    w("---")
+    w("type: note\nartifact: drift-pack\nstatus: generated\nowner: openclaw-drift-pack")
+    w(f"date: {now[:10]}\ngenerated: {now}")
+    w("---")
+    w("# Drift pack\n")
+    w("Generated by a script, not a model. Every file:line below is exact. "
+      "Chapter references use the short names in the legend; `host_vars:N` is line N of "
+      f"`{disp(HOST_VARS)}`; other automation paths are relative to `{disp(ANSIBLE_DIR)}/`.\n")
+    w("Legend: " + "; ".join(f"{c.short} = `{disp(os.path.relpath(c.path, V))}`" for c in chapters) + "\n")
+    w(f"Counts: {len(candidates)} candidates, {len(superseded_hits)} under a Superseded note, "
+      f"{ok} statements that agree, {len(path_hits)} chapter paths absent from automation, "
+      f"{len(corpus)} automation files scanned, plus the header of `{disp(COMPOSE)}`.\n")
+
+    def render_items(items, prefix):
+        for n, (kind, where, text, auto, note) in enumerate(items, 1):
+            w(f"- **{prefix}{n}** `{kind}` {where}: \"{text}\"\n  - automation: {auto}\n  - note: {note}")
+
+    w("Verdict guide by kind (apply unless the cited lines show the script matched something unrelated):\n")
+    w("- `fstype-mismatch`, `ram-mismatch`, `version-mismatch`, `gpu-power-out-of-range`, `unit-user-mismatch`: "
+      "DRIFT. The automation value is the current one.")
+    w("- `port-reassigned`: DRIFT unless the chapter line describes the service the automation assigns the port to.")
+    w("- `port-mismatch`: DRIFT when the line describes the named service on a port the automation gives to "
+      "another; FALSE-POSITIVE when the name only appears incidentally (a path, a profile name).")
+    w("- `port-on-portless-service`: DRIFT. The service has no listener in the automation.")
+    w("- `unit-replaced`: DRIFT. The chapter documents a systemd unit for a service the automation deploys "
+      "another way; the chapter is stale, the service is managed.")
+    w("- `unit-unmanaged`: DRIFT, and name it as missing automation.")
+    w("- `port-undeclared`: UNSURE unless the cited lines settle it.\n")
+    w("## Candidates\n")
+    w("Statements in current chapter text that the automation contradicts. Each note says what the "
+      "automation states; judge the chapter line against it.\n")
+    render_items(candidates, "C")
+    w("\n## Under a Superseded note\n")
+    w("Same checks, in sections a chapter already marks as superseded. Listed for completeness.\n")
+    render_items(superseded_hits, "S")
+    w("\n## Uncovered\n")
+    w("Absolute paths in current chapter text that appear nowhere in the automation "
+      "(a manual step, a renamed path, or prose).\n")
+    for p, where in sorted(path_hits.items(), key=lambda x: x[1]):
+        w(f"- {where} `{p}`")
+    w("\n## Undocumented\n")
+    w(f"- ports.* values no chapter mentions: {', '.join(undoc_ports) or 'none'}")
+    w(f"- roles no chapter names: {', '.join(undoc_roles) or 'none'}")
+
+    text = "\n".join(out) + "\n"
+    if len(text) > a.max_chars:
+        cut = text[: a.max_chars].rsplit("\n", 1)[0]
+        text = cut + f"\n\n**Truncated at {a.max_chars} characters by the generator.** " \
+                     "Report that the pack was truncated.\n"
+
+    d = os.path.dirname(os.path.abspath(a.out))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".drift-pack.")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, a.out)
+    print(f"{a.out}: {len(text)} chars, {len(candidates)} candidates, {len(superseded_hits)} superseded, "
+          f"{len(path_hits)} uncovered paths")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,40 @@
+# /etc/fstab — quantum (Sovereign AI Workstation)
+#
+# PROPOSAL 2026-09-21 — status: UNTESTED on quantum.
+# Syntax checked with `findmnt --verify --tab-file`; ntfs3 options checked against the kernel
+# ntfs3 documentation, not yet by a real mount. Change record and procedure: README.md here.
+#
+# This is a template. Render it before installing (README, "Apply"): the render step swaps
+# @ROOT_UUID@, @EFI_UUID@ and every LABEL= that exists on the host for the volume's UUID.
+# LABEL=lancedb stays a label on purpose: that disk is not installed yet.
+#
+# <source>        <mount point>        <type> <options>                                                                                   <dump> <pass>
+
+# ── Samsung 860 EVO 1 TB (SATA) ── ESP, OS root, raw staging lake ───────────────────────────────
+UUID=@ROOT_UUID@  /                    ext4   defaults,noatime,errors=remount-ro                                                          0 1
+UUID=@EFI_UUID@   /boot/efi            vfat   umask=0077                                                                                  0 1
+LABEL=datalake    /srv/datalake        ext4   defaults,noatime,commit=60,nofail,x-systemd.device-timeout=15s                              0 2
+
+# ── Crucial BX500 120 GB ×2 (SATA) ── container storage, swap ───────────────────────────────────
+LABEL=containers  /var/lib/containers  ext4   defaults,noatime,nofail,x-systemd.device-timeout=15s                                        0 2
+LABEL=swap        none                 swap   sw,pri=10,nofail,x-systemd.device-timeout=15s                                               0 0
+
+# ── Samsung 970 EVO 256 GB (PCI_E3 adapter — awaiting hardware) ── LanceDB ─────────────────────
+# Preserved and inert: nofail means boot does not wait for it. It mounts on the first boot after
+# the drive is formatted with the label:   sudo mkfs.ext4 -L lancedb /dev/<new-partition>
+LABEL=lancedb     /var/lib/lancedb     ext4   defaults,noatime,nofail,x-systemd.device-timeout=15s                                        0 2
+
+# ── Toshiba 1 TB HDD (SATA) ── backups ──────────────────────────────────────────────────────────
+LABEL=backups     /var/backups         ext4   defaults,noatime,nofail,x-systemd.device-timeout=15s                                        0 2
+
+# ── NTFS volumes shared with Windows (ntfs3) ────────────────────────────────────────────────────
+# Owner operator (1000:1000). You read and write; group and others can read, not write.
+#   dmask=022 -> directories 755      fmask=133 -> files 644 (no execute bits)
+# windows_names refuses names Windows cannot open (: ? * " < > | \ and a trailing dot or space).
+# Pass 0: there is no usable Linux fsck for NTFS; repair with chkdsk from Windows.
+LABEL=Projects    /srv/projects        ntfs3  uid=1000,gid=1000,dmask=022,fmask=133,noatime,windows_names,nofail,x-systemd.device-timeout=15s          0 0
+# Corpora adds noexec: it holds downloaded material, and nothing on it should ever run.
+LABEL=Corpora     /srv/corpora         ntfs3  uid=1000,gid=1000,dmask=022,fmask=133,noexec,noatime,windows_names,nofail,x-systemd.device-timeout=15s   0 0
+# Windows system volume. umask=022 (755 for everything) keeps execute bits because Proton runs
+# the Steam library from this disk (Handbook Ch 4 §5). If you stop gaming from Linux, append ,ro
+LABEL=Windows     /media/windows       ntfs3  uid=1000,gid=1000,umask=022,noatime,windows_names,nofail,x-systemd.device-timeout=15s                    0 0

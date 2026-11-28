@@ -1,0 +1,89 @@
+---
+- name: Create the data directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+  loop:
+    - "{{ open_notebook_data }}"
+    - "{{ open_notebook_data }}/data"
+    - "{{ open_notebook_data }}/surrealdb"
+
+- name: Generate the credentials once
+  # Never printed or registered. The SurrealDB password is the one deviation
+  # from invariant 4: neither SurrealDB nor Open Notebook reads it from a file,
+  # so it reaches both containers as an environment variable (from a 0600
+  # EnvironmentFile, not the unit). SurrealDB is reachable only inside the pod.
+  become: false
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      umask 077
+      d="{{ open_notebook_credentials | expanduser }}"
+      r() { head -c "$1" /dev/urandom | base64 -w0 | tr -d '/+=' ; }
+      # Each file on its own: any one may exist without the others (2026-10-20:
+      # surreal.env was present, the other two were not, and a `creates:` on
+      # surreal.env skipped the whole task, so the container could not start).
+      # Prints the names it created, nothing else.
+      [ -s "$d/open-notebook.encryption-key" ] || { r 48 > "$d/open-notebook.encryption-key"; echo encryption-key; }
+      [ -s "$d/open-notebook.password" ] || { r 18 > "$d/open-notebook.password"; echo password; }
+      [ -s "$d/open-notebook.surreal.env" ] || { printf 'SURREAL_USER=root\nSURREAL_PASS=%s\n' "$(r 33)" > "$d/open-notebook.surreal.env"; echo surreal.env; }
+    executable: /bin/bash
+  register: open_notebook_creds
+  changed_when: open_notebook_creds.stdout | length > 0
+  # A container that failed for want of a file only starts again on a restart.
+  notify: Restart Open Notebook
+
+- name: Assert all three credential files exist and are not empty
+  become: false
+  ansible.builtin.stat:
+    path: "{{ open_notebook_credentials | expanduser }}/{{ item }}"
+    get_checksum: false
+  loop: [open-notebook.encryption-key, open-notebook.password, open-notebook.surreal.env]
+  register: open_notebook_cred_files
+  failed_when: not open_notebook_cred_files.stat.exists or open_notebook_cred_files.stat.size == 0
+  when: not ansible_check_mode
+
+- name: Deploy the Open Notebook Quadlets
+  become: false
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "~/.config/containers/systemd/{{ item }}"
+    mode: "0644"
+  loop: [open-notebook.pod, open-notebook-surrealdb.container, open-notebook.container]
+  notify: [Reload user systemd for Open Notebook, Restart Open Notebook]
+
+- name: Apply unit changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Start Open Notebook
+  become: false
+  ansible.builtin.systemd_service:
+    name: open-notebook-pod.service
+    scope: user
+    state: started
+  when: not ansible_check_mode
+
+- name: Wait for Open Notebook on loopback
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ ports.open_notebook }}/"
+    use_proxy: false
+    status_code: [200, 307, 308]
+    follow_redirects: none
+  register: open_notebook_health
+  retries: 60
+  delay: 5
+  until: open_notebook_health.status in [200, 307, 308]
+  when: not ansible_check_mode
+
+- name: Register the catalogue models and set the default slots
+  ansible.builtin.import_tasks: models.yml
+  tags: [open_notebook_models]
+
+- name: Assert the published port is loopback-only (invariant 3)
+  ansible.builtin.include_tasks: "{{ role_path }}/../apps_base/tasks/assert_loopback.yml"
+  vars:
+    apps_port: "{{ ports.open_notebook }}"
+  when: not ansible_check_mode

@@ -1,0 +1,4 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Operator entry point: Hermes Agent in its sandbox (see /usr/local/sbin/hermes-run).
+exec sudo -n /usr/local/sbin/hermes-run "$@"

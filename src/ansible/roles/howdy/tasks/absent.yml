@@ -1,0 +1,59 @@
+---
+# PAM first, then the code.
+- name: Find PAM services this role created
+  ansible.builtin.find:
+    paths: /etc/pam.d
+    contains: ".*{{ howdy_pam_created_marker }}.*"
+    file_type: file
+    excludes: ['*~']
+  register: howdy_pam_created
+
+# Deleting restores the fallback to /etc/pam.d/other.
+- name: Delete PAM services this role created
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ howdy_pam_created.files | map(attribute='path') | list }}"
+
+- name: Find PAM services that reference Howdy or its hook
+  ansible.builtin.find:
+    paths: /etc/pam.d
+    contains: '.*(pam_howdy|linux-enable-ir-emitter).*'
+    file_type: file
+    excludes: ['*~']
+  register: howdy_pam_found
+
+- name: Remove Howdy and its hook from every PAM service
+  ansible.builtin.lineinfile:
+    path: "{{ item.0 }}"
+    regexp: "{{ item.1 }}"
+    state: absent
+    backup: true
+  loop: >-
+    {{ howdy_pam_found.files | map(attribute='path')
+       | reject('equalto', '/etc/pam.d/common-auth') | list
+       | product(['pam_howdy', 'linux-enable-ir-emitter']) | list }}
+
+- name: Remove the installed code, the venv, the dlib data and the cache
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ howdy_pam_module }}"
+    - "{{ howdy_bin }}"
+    - "{{ howdy_prefix }}/share/man/man1/howdy.1"
+    - "{{ howdy_py_dir }}"
+    - "{{ howdy_venv | dirname }}"
+    - "{{ howdy_dlib_data_dir | dirname }}"
+    - "{{ howdy_cache_dir }}"
+
+# Face models are biometric data; kept unless asked, so a rollback is not
+# also a re-enrolment.
+- name: Remove the configuration and enrolled models
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ howdy_config_dir }}"
+    - "{{ howdy_log_path }}"
+  when: howdy_purge_models | bool

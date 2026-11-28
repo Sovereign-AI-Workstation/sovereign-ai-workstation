@@ -1,0 +1,47 @@
+---
+# libvirt/KVM (system mode) for the Windows 11 guest: packages, polkit-gated
+# access, pools on vm (/srv/vm), no NAT network, no remote sockets, and a
+# transient smoke guest. `make libvirt` (guarded: installs a root daemon that
+# programs AppArmor per guest, and changes who can reach it).
+#
+#   sudo -v
+#   ansible-playbook --check --diff playbooks/libvirt.yml
+#   ansible-playbook playbooks/libvirt.yml
+#   ansible-playbook playbooks/libvirt.yml --tags libvirt-preflight,libvirt-verify   # read-only
+#   ansible-playbook playbooks/libvirt.yml -e libvirt_state=absent                   # rollback
+#
+# Not a boundary service and not a cloud model: no listener (libvirt-sock is a
+# unix socket; VNC/SPICE stay on 127.0.0.1). Guests on passt reach the network
+# as ordinary host processes would; §4.1 has not ruled on what a guest may hold.
+# Defines no guest: the Windows VM is created in virt-manager (or a later role).
+# Status: Tested on quantum 2026-10-20 (apply, smoke guest and verify green; ansible-core 2.21.4).
+- name: Libvirt / KVM
+  hosts: quantum
+  gather_facts: false
+
+  pre_tasks:
+    - name: Gather facts without escalation
+      ansible.builtin.setup:
+      become: false
+      tags: [always]
+
+    - name: Check for cached sudo credentials
+      ansible.builtin.command: sudo -n true
+      become: false
+      register: lv_sudo
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Assert sudo credentials are cached
+      ansible.builtin.assert:
+        that: lv_sudo.rc == 0
+        fail_msg: >-
+          sudo has no cached credentials. Run `sudo -v` and start again within
+          15 minutes (-K does not work with sudo-rs; see ansible.cfg).
+      tags: [always]
+
+  roles:
+    - role: libvirt
+      tags: [libvirt]

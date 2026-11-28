@@ -1,0 +1,26 @@
+# 81-disable-intel-bt.rules — keep the onboard Intel Bluetooth controller off the bus.
+#
+# Deployed from src/bluetooth-hid/ by ../sovereign-workstation-setup/bluetooth-hid.yml.
+# Target: /etc/udev/rules.d/81-disable-intel-bt.rules
+#
+# Why: Windows supports one Bluetooth controller at a time, so the Asus BT500
+# (Realtek RTL8761B) is the controller shared between both OSes and the onboard
+# Intel AX200 Bluetooth function is disabled in Windows. Leaving it enabled
+# under Linux gives two adapters, and since bonds are stored per adapter under
+# /var/lib/bluetooth/<adapter-MAC>/, the keyboard then connects to whichever one
+# happens to hold its key. That ambiguity cost an evening on 2026-09-25.
+#
+# Scope: vendor 8087 is Intel. On the MSI MAG X570 Tomahawk WiFi the AX200's
+# Bluetooth function is the only Intel USB device present — its Wi-Fi side is
+# PCIe and is NOT affected by this rule. Confirm before deploying:
+#     lsusb -d 8087:
+# The playbook asserts that exactly one such device exists.
+#
+# Deauthorizing removes the device from the bus, so the adapter disappears from
+# /sys/class/bluetooth entirely rather than merely being soft-blocked.
+#
+# Undo, without a reboot:
+#     echo 1 | sudo tee /sys/bus/usb/devices/<busid>/authorized
+# Undo permanently: remove this file, then `sudo udevadm control --reload`.
+
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="8087", ATTR{authorized}="0"

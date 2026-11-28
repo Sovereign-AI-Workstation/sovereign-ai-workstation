@@ -1,0 +1,31 @@
+---
+# Open Notebook 1.x with SurrealDB v2. Speech (source transcription, podcast
+# audio) comes from roles/speech when speech_enabled (2026-10-16); without it
+# no STT/TTS provider is configured. Status: UNTESTED on quantum.
+open_notebook_data: "{{ apps_data_root }}/open-notebook"
+open_notebook_url: https://notebook.sovereign.local
+open_notebook_credentials: "~{{ admin_user }}/.config/sovereign-stack/credentials"
+# Files in that directory, created once, 0600:
+#   open-notebook.encryption-key  encrypts provider credentials stored in the DB
+#   open-notebook.password        the app login password
+#   open-notebook.surreal.env     SURREAL_USER / SURREAL_PASS (see the note in tasks)
+
+# --- Model registry (2026-10-15, tasks/models.yml) -----------------------------
+# What Open Notebook is given, from the inventory's ollama_catalogue: chat and
+# vision models as language models through the gateway, embedding models from
+# Ollama. Provider names are Open Notebook's (api/routers/models.py, upstream
+# main, read 2026-10-15); with no credential attached, Esperanto takes the base
+# URLs from the Quadlet's OPENAI_COMPATIBLE_BASE_URL and OLLAMA_API_BASE.
+open_notebook_catalogue: "{{ ollama_catalogue | default([]) }}"
+open_notebook_chat_provider: openai_compatible     # the gateway (invariant 1)
+open_notebook_embedding_provider: ollama
+# STT and TTS (speech_enabled): the openai_compatible provider, which the
+# Quadlet's _STT/_TTS overrides point at the local speech service.
+open_notebook_speech_provider: openai_compatible
+# Defaults. The language slots are enforced on every run. The embedding default
+# is only set while unset: changing it orphans every vector already stored, so
+# a differing value is reported, not overwritten, unless this is true.
+open_notebook_default_language_model: "{{ default_chat_model }}"
+open_notebook_default_embedding_model: "{{ apps_embedding_model }}"
+open_notebook_enforce_embedding_default: false
+open_notebook_api: "http://127.0.0.1:{{ ports.open_notebook }}/api"

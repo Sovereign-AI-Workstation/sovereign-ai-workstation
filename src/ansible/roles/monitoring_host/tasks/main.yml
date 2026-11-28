@@ -1,0 +1,146 @@
+---
+# --- node_exporter -----------------------------------------------------------
+- name: Install node_exporter and its textfile collectors
+  ansible.builtin.apt:
+    name: "{{ monitoring_host_node_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Bind node_exporter to loopback and enable the systemd and textfile collectors
+  ansible.builtin.template:
+    src: prometheus-node-exporter.default.j2
+    dest: /etc/default/prometheus-node-exporter
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart node exporter
+
+- name: Create the textfile directory
+  ansible.builtin.file:
+    path: "{{ monitoring_host_textfile_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# --- Drive temperatures ---------------------------------------------------------
+- name: Load drivetemp so SATA drives appear as hwmon chips (NVMe already does)
+  # node_exporter's default hwmon collector then exports both as
+  # node_hwmon_temp_celsius; the dashboard panel reads that.
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/drivetemp.conf
+    content: "drivetemp\n"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Load drivetemp now
+  community.general.modprobe:
+    name: drivetemp
+    state: present
+  when: not ansible_check_mode
+
+# --- GPU metrics --------------------------------------------------------------
+- name: Install the GPU metrics script
+  ansible.builtin.template:
+    src: quantum-gpu-metrics.j2
+    dest: /usr/local/sbin/quantum-gpu-metrics
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the GPU metrics service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [quantum-gpu-metrics.service, quantum-gpu-metrics.timer]
+  notify: Reload systemd for monitoring
+
+# --- Alloy (log shipper) -------------------------------------------------------
+- name: Add Grafana's signed apt repository
+  ansible.builtin.deb822_repository:
+    name: grafana
+    types: [deb]
+    uris: ["{{ monitoring_host_grafana_repo }}"]
+    suites: [stable]
+    components: [main]
+    signed_by: "{{ monitoring_host_grafana_key }}"
+  register: monitoring_host_grafana_repo_added
+
+- name: Install Alloy
+  ansible.builtin.apt:
+    name: alloy
+    state: present
+    update_cache: "{{ monitoring_host_grafana_repo_added.changed }}"
+  when: not ansible_check_mode or not monitoring_host_grafana_repo_added.changed
+
+- name: Let Alloy read the journal, user journals included
+  ansible.builtin.user:
+    name: alloy
+    groups: [systemd-journal, adm]
+    append: true
+  when: not ansible_check_mode
+
+- name: Let Alloy read the shipped log files
+  # ACLs rather than wider modes: the directories stay 0750 root.
+  ansible.posix.acl:
+    path: "{{ item.0.path | dirname }}"
+    entity: alloy
+    etype: user
+    permissions: "{{ item.1.perm }}"
+    default: "{{ item.1.default }}"
+    state: present
+  loop: "{{ monitoring_host_log_files | product([{'perm': 'rx', 'default': false}, {'perm': 'r', 'default': true}]) | list }}"
+  loop_control:
+    label: "{{ item.0.path | dirname }} {{ 'default ' if item.1.default else '' }}{{ item.1.perm }}"
+  when: not ansible_check_mode
+
+- name: Let Alloy read the existing log files
+  ansible.builtin.shell:
+    cmd: set -o pipefail; find "{{ item.path | dirname }}" -maxdepth 1 -type f -exec setfacl -m u:alloy:r {} +
+    executable: /bin/bash
+  loop: "{{ monitoring_host_log_files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Write the Alloy configuration
+  ansible.builtin.template:
+    src: config.alloy.j2
+    dest: /etc/alloy/config.alloy
+    owner: root
+    group: alloy
+    mode: "0640"
+  notify: Restart Alloy
+  when: not ansible_check_mode or not monitoring_host_grafana_repo_added.changed
+
+- name: Bind Alloy's UI and metrics to loopback, without usage reporting
+  ansible.builtin.lineinfile:
+    path: /etc/default/alloy
+    regexp: '^CUSTOM_ARGS='
+    line: 'CUSTOM_ARGS="--server.http.listen-addr=127.0.0.1:{{ ports.alloy }} --disable-reporting"'
+  notify: Restart Alloy
+  when: not ansible_check_mode or not monitoring_host_grafana_repo_added.changed
+
+- name: Apply unit and configuration changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start the collectors
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: [prometheus-node-exporter.service, quantum-gpu-metrics.timer, alloy.service]
+  when: not ansible_check_mode
+
+- name: Assert the collectors listen on loopback only (invariant 3)
+  ansible.builtin.include_tasks: "{{ role_path }}/../apps_base/tasks/assert_loopback.yml"
+  vars:
+    apps_port: "{{ item }}"
+  loop: ["{{ ports.node_exporter }}", "{{ ports.alloy }}"]
+  when: not ansible_check_mode

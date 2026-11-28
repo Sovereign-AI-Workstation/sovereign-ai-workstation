@@ -1,0 +1,35 @@
+---
+# Mounts the boot script refuses to continue without.
+# Revised 18 Oct for the LUKS/LVM layout (reinstall runbook "Target layout"):
+# /srv/models is its own LV and Ollama cannot start without it.
+init_required_mounts:
+  - /srv/projects
+  - /srv/models
+  - /srv/corpora
+  - /var/backups
+  - /var/lib/containers
+  - /var/lib/lancedb
+
+# /var/lib/lancedb was moved to OPTIONAL on 22 September as a workaround for the
+# 250 GB NVMe not being installed. That drive has been present since
+# 27 September (ext4, 228 GiB, in fstab by label), so a missing /var/lib/lancedb
+# is once again a real fault rather than the normal state.
+#
+# Corrected 2026-10-03: the comment above claimed it was "required again here"
+# while the mount appeared in NEITHER list, so workstation-init did not guard it
+# at all. roles/common pre-creates the directory 0775, and the fstab entry is
+# nofail, so a drive that failed to enumerate left a writable directory on the
+# root disk and LanceDB wrote into it — exactly the defect the 27 September
+# hardware change was supposed to close. It is now in the required list.
+# /srv/datalake stays optional: it is raw staging.
+init_optional_mounts: [/srv/datalake, /srv/games, /srv/sync, /srv/vm, /srv/scratch]
+
+init_stack_user: "{{ admin_user }}"
+init_compose_file: "{{ vault_path }}/src/compose/sovereign-stack.yml"
+init_compose_env_file: "/home/{{ admin_user }}/.config/sovereign-stack/env"
+init_step_ca_health_url: https://ca.sovereign.local:9000/health   # step-ca listens on 127.0.0.1:9000 (roles/pki)
+
+# false leaves the settings file commented out, which is what keeps the
+# container stack from starting at boot. Set true only once the env file and the
+# credential exist — see roles/containers.
+init_enable_stack: false

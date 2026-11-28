@@ -1,0 +1,17 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Reload the Ollama AppArmor profile
+  ansible.builtin.command:
+    argv: [apparmor_parser, -r, "/etc/apparmor.d/{{ ollama_apparmor_profile }}"]
+  changed_when: true
+
+- name: Restart Ollama
+  ansible.builtin.systemd_service:
+    name: ollama
+    state: restarted
+  # --check on a fresh host: the unit was only planned, so systemd cannot find
+  # it when verify.yml flushes handlers.
+  ignore_errors: "{{ ansible_check_mode }}"

@@ -1,0 +1,131 @@
+---
+- name: Require a known state
+  ansible.builtin.assert:
+    that: gdrive_state in ['present', 'absent']
+    fail_msg: "gdrive_state must be present or absent, not {{ gdrive_state }}"
+    quiet: true
+
+- name: Require the play to run as admin_user
+  # The per-user tasks write into the connecting user's home with become: false.
+  ansible.builtin.assert:
+    that: ansible_facts.user_id == admin_user
+    fail_msg: "Run this playbook as {{ admin_user }}, not {{ ansible_facts.user_id }}."
+    quiet: true
+
+- name: Resolve paths
+  ansible.builtin.set_fact:
+    gdrive_home: "{{ ansible_facts.user_dir }}"
+    gdrive_sync_dir_abs: "{{ gdrive_sync_dir | regex_replace('^~', ansible_facts.user_dir) }}"
+    gdrive_other_abs: "{{ gdrive_other_sync_dirs | map('regex_replace', '^~', ansible_facts.user_dir) | list }}"
+    gdrive_unit_dir: "{{ ansible_facts.user_dir }}/.config/systemd/user"
+    gdrive_state_dir: "{{ ansible_facts.user_dir }}/.local/state/gdrive-bisync"
+
+- name: Require sync_dir to be an absolute, normalised path below the home directory
+  ansible.builtin.assert:
+    that:
+      - gdrive_sync_dir_abs is abs
+      - gdrive_sync_dir_abs == (gdrive_sync_dir_abs | normpath)
+      - (gdrive_sync_dir_abs ~ '/').startswith(gdrive_home ~ '/')
+      - gdrive_sync_dir_abs != gdrive_home
+      - not (gdrive_sync_dir_abs ~ '/').startswith(gdrive_home ~ '/.')
+    fail_msg: >-
+      sync_dir {{ gdrive_sync_dir_abs }} must be a directory under {{ gdrive_home }},
+      not the home itself and not a dot-directory (it would upload ~/.config,
+      ~/.ssh or the rclone token itself).
+    quiet: true
+
+- name: Refuse a sync_dir that overlaps the vault, /srv or a system path
+  # §4.1 does not exist; checked both ways: inside, and containing.
+  ansible.builtin.assert:
+    that:
+      - not ((gdrive_sync_dir_abs ~ '/').startswith(item ~ '/'))
+      - not ((item ~ '/').startswith(gdrive_sync_dir_abs ~ '/'))
+    fail_msg: "sync_dir {{ gdrive_sync_dir_abs }} overlaps {{ item }}. Refused (no §4.1 policy)."
+    quiet: true
+  loop: "{{ gdrive_forbidden_roots + gdrive_other_abs }}"
+
+- name: Require the bind source to be a subdirectory of the sync mount, and nothing else
+  ansible.builtin.assert:
+    that:
+      - gdrive_bind_source is abs
+      - gdrive_bind_source == (gdrive_bind_source | normpath)
+      - gdrive_bind_source.startswith(gdrive_bind_parent ~ '/')
+      - not ((vault_path ~ '/').startswith(gdrive_bind_source ~ '/'))
+      - not ((gdrive_bind_source ~ '/').startswith(vault_path ~ '/'))
+    fail_msg: "gdrive_bind_source {{ gdrive_bind_source }} must sit below {{ gdrive_bind_parent }} and away from the vault."
+    quiet: true
+
+- name: Read the mount table for the sync volume and sync_dir
+  ansible.builtin.command:
+    argv: [findmnt, -rn, -o, "FSROOT,SOURCE", -M, "{{ item }}"]
+  register: gdrive_findmnt
+  loop: ["{{ gdrive_bind_parent }}", "{{ gdrive_sync_dir_abs }}"]
+  changed_when: false
+  failed_when: gdrive_findmnt.rc not in [0, 1]
+  check_mode: false
+
+- name: Record what is mounted
+  ansible.builtin.set_fact:
+    gdrive_parent_mounted: "{{ gdrive_findmnt.results[0].rc == 0 }}"
+    gdrive_bind_mounted: "{{ gdrive_findmnt.results[1].rc == 0 }}"
+    gdrive_bind_fsroot: "{{ (gdrive_findmnt.results[1].stdout.split(' ') | first) if gdrive_findmnt.results[1].rc == 0 else '' }}"
+    # FSROOT of the bind, relative to the sync file system's root.
+    gdrive_bind_fsroot_expected: "{{ gdrive_bind_source[gdrive_bind_parent | length :] }}"
+
+- name: Refuse to run without sync mounted (fail closed)
+  # Otherwise /srv/sync/GoogleDrive would be created on the 250 GB root and
+  # the first resync would fill it.
+  ansible.builtin.assert:
+    that: gdrive_parent_mounted | bool
+    fail_msg: "{{ gdrive_bind_parent }} is not mounted. Unlock and mount sync first (systemctl status srv-sync.mount)."
+    quiet: true
+  when: gdrive_state == 'present'
+
+- name: Refuse a sync_dir mounted from somewhere else
+  ansible.builtin.assert:
+    that: gdrive_bind_fsroot == gdrive_bind_fsroot_expected
+    fail_msg: >-
+      {{ gdrive_sync_dir_abs }} is already mounted, from {{ gdrive_findmnt.results[1].stdout }}
+      (FSROOT {{ gdrive_bind_fsroot }}), not {{ gdrive_bind_source }}. Fix the
+      fstab line by hand, or unmount it, before this role takes it over.
+    quiet: true
+  when: gdrive_state == 'present' and gdrive_bind_mounted | bool
+
+- name: Inspect sync_dir
+  become: false
+  ansible.builtin.stat:
+    path: "{{ gdrive_sync_dir_abs }}"
+    follow: false
+  register: gdrive_sync_stat
+
+- name: Refuse a symlinked sync_dir
+  ansible.builtin.assert:
+    that: not (gdrive_sync_stat.stat.islnk | default(false))
+    fail_msg: "{{ gdrive_sync_dir_abs }} is a symlink (to {{ gdrive_sync_stat.stat.lnk_source | default('?') }}). Use a real directory."
+    quiet: true
+
+- name: Look for files under the unmounted sync_dir
+  ansible.builtin.command:
+    argv: [find, "{{ gdrive_sync_dir_abs }}", -mindepth, "1", -maxdepth, "1", -print, -quit]
+  register: gdrive_underneath
+  changed_when: false
+  check_mode: false
+  when:
+    - gdrive_state == 'present'
+    - not gdrive_bind_mounted | bool
+    - gdrive_sync_stat.stat.exists | default(false)
+
+- name: Refuse to hide files under the bind mount
+  ansible.builtin.assert:
+    that: (gdrive_underneath.stdout | default('')) == ''
+    fail_msg: >-
+      {{ gdrive_sync_dir_abs }} is not mounted and is not empty ({{ gdrive_underneath.stdout }}).
+      The bind would hide those files. Move them first, e.g.
+      sudo install -d -o {{ admin_user }} -g {{ admin_user }} -m 0700 {{ gdrive_bind_source }} &&
+      rsync -a --remove-source-files {{ gdrive_sync_dir_abs }}/ {{ gdrive_bind_source }}/ &&
+      find {{ gdrive_sync_dir_abs }} -mindepth 1 -type d -empty -delete
+    quiet: true
+  when: gdrive_underneath is not skipped
+
+- name: Detect the remote (again in user.yml, after rclone is installed)
+  ansible.builtin.import_tasks: remote.yml

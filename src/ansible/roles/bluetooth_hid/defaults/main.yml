@@ -1,0 +1,43 @@
+---
+bt_hid_src: "{{ (role_path ~ '/../../..') | realpath }}/bluetooth-hid"
+bt_hid_keyboard_mac: "AA:BB:CC:00:00:02"
+
+# The onboard Intel AX200 Bluetooth function. Vendor 8087 is Intel; its
+# Wi-Fi side is PCIe and is not affected. Disabled because Windows supports
+# one controller at a time and the BT500 is the shared one.
+bt_hid_intel_vendor: "8087"
+# true: an external dongle is the controller and the Intel one is kept off the
+# bus (81-disable-intel-bt.rules). false: the Intel controller is the one in
+# use; the rule is removed and the controller re-authorized on the spot.
+bt_hid_disable_intel: true
+bt_hid_deauthorize_intel_now: false
+
+# BlueZ. Both differ from upstream defaults, deliberately:
+#   FastConnectable   default false; true shortens the post-resume page scan
+#   JustWorksRepairing default never; always permits a silently re-pairing
+#                     keyboard, which is what turns a one-sided bond permanent
+bt_hid_main_conf: /etc/bluetooth/main.conf
+bt_hid_input_conf: /etc/bluetooth/input.conf
+bt_hid_fast_connectable: true
+bt_hid_just_works_repairing: always
+bt_hid_restart_bluetooth: true
+
+# btusb. One file, replacing two that set the same parameter.
+bt_hid_modprobe_file: /etc/modprobe.d/btusb-no-autosuspend.conf
+bt_hid_modprobe_legacy:
+  - /etc/modprobe.d/btusb.conf
+  - /etc/modprobe.d/btusb_disable_autosuspend.conf
+# btusb.ko was not in the initramfs (verified 2026-09-25 with lsinitramfs, on
+# initramfs-tools). Since 18 Oct the image is dracut-built: re-check with
+# `sudo lsinitrd | grep btusb` before relying on this default.
+bt_hid_update_initramfs: false
+
+# Resume recovery.
+bt_hid_resume_script: /usr/local/sbin/bluetooth-resume.sh
+bt_hid_resume_unit: /etc/systemd/system/bluetooth-resume.service
+bt_hid_resume_defaults: /etc/default/bluetooth-resume
+bt_hid_resume_reload_module: false
+bt_hid_resume_settle: 2
+
+bt_hid_backup_root: /var/backups
+

@@ -1,0 +1,128 @@
+---
+# Profiles are generated from what is actually installed, so a ROCm upgrade
+# that adds, removes or moves a binary changes the profiles on the next run.
+- name: Inventory every executable ROCm ships in bin/, by resolved path
+  ansible.builtin.shell:
+    executable: /bin/bash
+    cmd: |
+      set -o pipefail
+      set -eu
+      root='{{ rocm_tree.stdout }}'
+      for f in "$root"/bin/*; do
+        [ -x "$f" ] || continue
+        r=$(readlink -f "$f")
+        # Third field: the interpreter, from the shebang. rocm_agent_enumerator
+        # is a `#!/usr/bin/env python3` script without a .py name (2026-10-04).
+        interp=$(head -n1 "$r" 2>/dev/null | sed -nE 's|^#! *([^ ]+)( +([^ ]+))?.*|\1 \3|p')
+        case "$r" in "$root"/*) printf '%s|%s|%s\n' "$(basename "$f")" "$r" "$interp" ;; esac
+      done | sort -u
+  register: rocm_bin_inventory
+  changed_when: false
+  check_mode: false
+
+- name: Classify device tools and toolchain
+  ansible.builtin.set_fact:
+    rocm_device_profiles: >-
+      {%- set out = [] -%}
+      {%- for line in rocm_bin_inventory.stdout_lines -%}
+        {%- set name, path, interp = line.split('|') -%}
+        {%- if name in rocm_device_tools -%}
+          {%- set _ = out.append({'name': name, 'path': path,
+                                  'python': path.endswith('.py') or 'python' in interp,
+                                  'sysfs_write': name in rocm_sysfs_write_tools}) -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+    rocm_toolchain_paths: >-
+      {%- set dev = [] -%}
+      {%- for line in rocm_bin_inventory.stdout_lines -%}
+        {%- set name, path, interp = line.split('|') -%}
+        {%- if name in rocm_device_tools -%}{%- set _ = dev.append(path) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ rocm_bin_inventory.stdout_lines | map('split', '|') | map(attribute=1)
+         | reject('in', dev) | reject('search', '/(lib/)?llvm/bin/')
+         | unique | sort | list }}
+
+- name: Report what will be confined
+  ansible.builtin.debug:
+    msg:
+      - "ROCm tree: {{ rocm_tree.stdout }}"
+      - "Device tool profiles: {{ rocm_device_profiles | map(attribute='name') | list }}"
+      - "rocm-toolchain: {{ rocm_toolchain_paths | length }} binaries in bin/ plus llvm/bin/*"
+
+- name: Refuse to confine an empty or unexpected tree
+  ansible.builtin.assert:
+    that:
+      - rocm_tree.stdout is match('^/opt/rocm/core-' ~ rocm_major ~ '[.]')
+      - rocm_device_profiles | selectattr('name', 'equalto', 'rocminfo') | list | length == 1
+    fail_msg: >-
+      /opt/rocm resolves to '{{ rocm_tree.stdout }}' and rocminfo was
+      {{ '' if rocm_device_profiles | selectattr('name', 'equalto', 'rocminfo') | list else 'NOT ' }}found
+      in it. Settle H15 first; profiles attached to the wrong tree confine nothing.
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Deploy a profile per device tool
+  ansible.builtin.template:
+    src: rocm-device-tool.apparmor.j2
+    dest: "/etc/apparmor.d/rocm-{{ item.name }}"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: apparmor_parser -Q -K %s
+  loop: "{{ rocm_device_profiles }}"
+  loop_control:
+    label: "rocm-{{ item.name }} -> {{ item.path }}"
+  notify: Reload the ROCm AppArmor profiles
+
+- name: Deploy the toolchain profile
+  ansible.builtin.template:
+    src: rocm-toolchain.apparmor.j2
+    dest: /etc/apparmor.d/rocm-toolchain
+    owner: root
+    group: root
+    mode: "0644"
+    validate: apparmor_parser -Q -K %s
+  notify: Reload the ROCm AppArmor profiles
+
+- name: Record the profile files the handler reloads
+  ansible.builtin.set_fact:
+    rocm_profile_files: >-
+      {{ (rocm_device_profiles | map(attribute='name') | map('regex_replace', '^', '/etc/apparmor.d/rocm-') | list)
+         + ['/etc/apparmor.d/rocm-toolchain'] }}
+
+# no-handler suppressed: bridge from apparmor_gpu's registered result into our handler.
+- name: Reload when the shared GPU abstraction changed
+  ansible.builtin.debug:
+    msg: abstractions/{{ apparmor_gpu_abstraction }} changed; reloading the ROCm profiles.
+  changed_when: true
+  # default({}): under --tags the apparmor_gpu task can be skipped without
+  # registering anything, and `is changed` on an undefined value is an error
+  # (`--tags rocm-apparmor`, 2026-10-16).
+  when: (apparmor_gpu_abstraction_file | default({})) is changed  # noqa: no-handler
+  notify: Reload the ROCm AppArmor profiles
+
+# Authoritative: a profile this role no longer renders is unloaded and removed,
+# e.g. a device tool dropped from rocm_device_tools.
+- name: Find ROCm profiles on the host
+  ansible.builtin.find:
+    paths: /etc/apparmor.d
+    patterns: "rocm-*"
+    file_type: file
+  register: rocm_profiles_present
+
+- name: Unload stale ROCm profiles
+  ansible.builtin.command:
+    argv: [apparmor_parser, -R, "{{ item }}"]
+  loop: "{{ rocm_profiles_present.files | map(attribute='path') | reject('in', rocm_profile_files) | list }}"
+  changed_when: true
+  failed_when: false
+
+- name: Remove stale ROCm profiles
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: "{{ rocm_profiles_present.files | map(attribute='path') | reject('in', rocm_profile_files) | list }}"
+
+- name: Load profile changes before the smoke test
+  ansible.builtin.meta: flush_handlers

@@ -1,0 +1,12 @@
+# {{ ansible_managed }}
+# Before the OpenClaw jobs (quantum-drift-report 02:15, quantum-hygiene-report 02:45).
+[Unit]
+Description=OpenClaw night-shift preparation
+
+[Timer]
+OnCalendar={{ openclaw_prep_calendar }}
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

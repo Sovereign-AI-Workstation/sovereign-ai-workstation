@@ -1,0 +1,116 @@
+---
+- name: Record the start of verification
+  ansible.builtin.command:
+    argv: [date, +%s]
+  register: llama_moe_t0
+  changed_when: false
+
+- name: Verification
+  block:
+    - name: Wait for the server (loads ~17 GiB of experts into RAM)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.llama_moe }}/health"
+      register: llama_moe_health
+      until: llama_moe_health.status == 200
+      retries: "{{ (llama_moe_verify_timeout | int / 5) | int }}"
+      delay: 5
+
+    - name: List models
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.llama_moe }}/v1/models"
+      register: llama_moe_models
+
+    - name: Chat completion
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.llama_moe }}/v1/chat/completions"
+        method: POST
+        body_format: json
+        body:
+          model: "{{ llama_moe_alias }}"
+          messages: [{role: user, content: "Reply with the single word OK."}]
+          max_tokens: 64
+          temperature: 0
+        timeout: "{{ llama_moe_verify_timeout }}"
+      register: llama_moe_chat
+
+    - name: Read the server's VRAM and AppArmor label
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; pid=$(systemctl show {{ llama_moe_unit }} -p MainPID --value);
+          cat /sys/class/kfd/kfd/proc/$pid/vram_* 2>/dev/null | awk '{s+=$1} END{print s+0}';
+          cat /proc/$pid/attr/apparmor/current 2>/dev/null || cat /proc/$pid/attr/current
+      register: llama_moe_probe
+      changed_when: false
+
+    - name: Read what the GPU instance has resident
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ports.ollama }}/api/ps"
+      register: llama_moe_ollama_ps
+
+    - name: Assert served, sane, small on the GPU, and the chat model untouched
+      ansible.builtin.assert:
+        that:
+          - llama_moe_alias in (llama_moe_models.json.data | map(attribute='id') | list)
+          - (_content ~ _reasoning) | length > 0
+          - _content is not search('<start_of_turn>|<end_of_turn>|<\|im_start\|>|<\|im_end\|>')
+          - (llama_moe_probe.stdout_lines[0] | int) > 0
+          - (llama_moe_probe.stdout_lines[0] | int) <= (llama_moe_vram_max_gib | float * 1024**3)
+          # NoNewPrivileges=yes makes the kernel STACK the unit's profile on the
+          # unconfined label instead of replacing it: the label reads
+          # 'llama-moe//&unconfined (enforce)'. A stack is the intersection, and
+          # unconfined restricts nothing, so the profile alone applies (2026-10-16).
+          - (llama_moe_probe.stdout_lines[1] | trim) is match('^' ~ (llama_moe_apparmor_profile | regex_escape) ~ '(//&unconfined)? \\(' ~ _mode ~ '\\)$')
+          # Every model Ollama holds is still fully on the GPU (no H14 spill).
+          - llama_moe_ollama_ps.json.models | map(attribute='size') | list == llama_moe_ollama_ps.json.models | map(attribute='size_vram') | list
+        fail_msg: >-
+          llama-moe: models={{ llama_moe_models.json.data | default([]) | map(attribute='id') | list }},
+          reply='{{ _content }}', VRAM={{ '%.2f' | format(llama_moe_probe.stdout_lines[0] | int / 1024**3) }} GiB
+          (max {{ llama_moe_vram_max_gib }}), label='{{ llama_moe_probe.stdout_lines[1] | default('') }}',
+          ollama ps={{ llama_moe_ollama_ps.json.models | default([]) | map(attribute='name') | list }}.
+          Template tokens in the reply: set llama_moe_chat_template.
+        success_msg: >-
+          {{ llama_moe_alias }} answers on 127.0.0.1:{{ ports.llama_moe }} with
+          {{ '%.2f' | format(llama_moe_probe.stdout_lines[0] | int / 1024**3) }} GiB VRAM
+          ({{ llama_moe_ncmoe }}/{{ llama_moe_layers }} layers' experts in RAM).
+        quiet: true
+      vars:
+        _content: "{{ llama_moe_chat.json.choices[0].message.content | default('') }}"
+        _reasoning: "{{ llama_moe_chat.json.choices[0].message.reasoning_content | default('') }}"
+        _mode: "{{ 'complain' if llama_moe_apparmor_complain | bool else 'enforce' }}"
+
+    - name: Count AppArmor events for the profile (complain = what enforce would refuse)
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; journalctl -k -o cat --since @{{ llama_moe_t0.stdout }}
+          | grep -E 'apparmor="(ALLOWED|DENIED)"' | grep -c 'profile="{{ llama_moe_apparmor_profile }}' || true
+      register: llama_moe_aa_events
+      changed_when: false
+
+    - name: Report readiness for enforce mode
+      ansible.builtin.debug:
+        msg: >-
+          {{ llama_moe_aa_events.stdout | trim }} AppArmor event(s) for {{ llama_moe_apparmor_profile }}
+          since verification began. {{ 'Zero: candidate for llama_moe_apparmor_complain: false (the kernel log is rate-limited, so confirm over a day of use).'
+          if (llama_moe_aa_events.stdout | trim) == '0' else 'Read them with journalctl -k | grep llama-moe and add the rules before enforcing.' }}
+
+  rescue:
+    - name: Collect the server's last log lines and AppArmor events
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: >-
+          set -o pipefail; journalctl -u {{ llama_moe_unit }} -b -o cat | tail -30;
+          echo '--- apparmor';
+          journalctl -k -o cat --since @{{ llama_moe_t0.stdout }} | grep 'profile="{{ llama_moe_apparmor_profile }}' | tail -20
+      register: llama_moe_evidence
+      changed_when: false
+      failed_when: false
+
+    - name: Fail closed with the evidence
+      ansible.builtin.fail:
+        msg: |
+          llama-moe failed verification. It is still enabled; stop it with
+          `sudo systemctl disable --now {{ llama_moe_unit }}` or remove it with
+          `ansible-playbook -K playbooks/llama-moe.yml -e llama_moe_state=absent`.
+          {{ llama_moe_evidence.stdout | default('') }}

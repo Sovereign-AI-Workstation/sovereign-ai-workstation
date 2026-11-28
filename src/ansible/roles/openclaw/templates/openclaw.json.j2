@@ -1,0 +1,13 @@
+{#
+  OpenClaw's schema wants JSON numbers for these three keys. A "{{ x | int }}"
+  inside a role variable stays a string on ansible-core releases without native
+  types (seen on quantum 2026-10-15: "expected number, received string"), so the
+  numbers are set here, where `| int` is evaluated as a real integer.
+-#}
+{% set _model = (openclaw_config.models.providers.ollama.models | first)
+   | combine({'contextWindow': openclaw_model_context | int,
+              'maxTokens': openclaw_model_max_tokens | int}) %}
+{% set _cfg = openclaw_config
+   | combine({'gateway': {'port': openclaw_port | int}}, recursive=True)
+   | combine({'models': {'providers': {'ollama': {'models': [_model]}}}}, recursive=True) %}
+{{ _cfg | to_nice_json(indent=2) }}

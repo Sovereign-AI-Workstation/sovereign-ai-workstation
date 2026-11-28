@@ -1,0 +1,73 @@
+---
+- name: Assert no model is named into the cloud namespace
+  # Every name this role pulls, creates or derives (2026-10-15: pulled and
+  # tag-derived models added; before, only the GGUF imports were checked).
+  ansible.builtin.assert:
+    that: >-
+      ((ollama_models | map(attribute='name') | list)
+       + (ollama_derived_models | map(attribute='name') | list)
+       + (ollama_pull_models | list))
+      | select('match', '^(' ~ (ollama_forbidden_name_prefixes | join('|')) ~ ')')
+      | list | length == 0
+    fail_msg: >-
+      A model name matches CLOUD_MODEL_PREFIXES. The gateway routes on the model
+      name, so such a model would be tokenized and sent to a cloud provider.
+    quiet: true
+  tags: [always]
+
+- name: Assert the D2 preconditions before running the daemon unprivileged
+  ansible.builtin.assert:
+    that:
+      - ("gid=" ~ quantum_gid) in _projects_opts
+    fail_msg: >-
+      ollama_run_unprivileged is true but /srv/projects is not mounted with
+      gid={{ quantum_gid }} (live: {{ _projects_opts }}). The daemon would not be
+      able to write {{ ollama_models_dir }}. Apply playbooks/storage.yml first —
+      this is the coupled fix in Invariant 7.
+    quiet: true
+  vars:
+    _projects_opts: >-
+      {{ ansible_facts.mounts | selectattr('mount', 'equalto', '/srv/projects')
+         | map(attribute='options') | first | default('') }}
+  when: ollama_run_unprivileged | bool
+
+- name: Install
+  ansible.builtin.import_tasks: install.yml
+  tags: [ollama-install]
+# AppArmor before the unit: the unit names the profile, and a unit started
+# before the profile is loaded refuses to start.
+- name: AppArmor
+  ansible.builtin.import_tasks: apparmor.yml
+  tags: [ollama-apparmor]
+- name: Service
+  ansible.builtin.import_tasks: service.yml
+  tags: [ollama-service]
+# Handlers are flushed here, so the import below talks to a daemon running the
+# unit this play just wrote — not the old one, and not none at all.
+# always, not a tag list that includes models: --skip-tags skips a task carrying
+# ANY skipped tag, so [.., models] made `--skip-tags models` silently skip the
+# GPU check on the 2026-10-04 run. always also keeps it in front of a
+# `--tags models` run. Read-only unless a handler is pending.
+- name: Running on the GPU
+  ansible.builtin.import_tasks: verify.yml
+  tags: [always, ollama-verify]
+- name: Default chat model present in the store
+  ansible.builtin.import_tasks: pull.yml
+  tags: [always, ollama-verify]
+# Derivatives of pulled tags share their blobs, so unlike `models` (GGUF
+# copies) they are cheap and belong in the default run (2026-10-15).
+# Before the smoke test since 2026-10-16: the default chat model is itself a
+# derivative (qwen38-27b-text-32k), so it must exist before it is tested.
+- name: Models derived from pulled tags
+  ansible.builtin.import_tasks: derived.yml
+  tags: [ollama-derived]
+- name: Smoke test under the enforced profile
+  ansible.builtin.import_tasks: smoke.yml
+  tags: [always, ollama-verify]
+# Opt-in: loads every catalogue model in turn. `make verify-models`.
+- name: Catalogue check (GPU fit, capabilities, images through the gateway)
+  ansible.builtin.import_tasks: catalogue_verify.yml
+  tags: [never, verify-models]
+- name: Derived models
+  ansible.builtin.import_tasks: models.yml
+  tags: [models]

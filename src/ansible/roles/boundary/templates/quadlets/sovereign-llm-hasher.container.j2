@@ -1,0 +1,30 @@
+{% set desc = 'llm-hasher (tokenization vault; never proxied)' %}{% set after = ['sovereign-presidio-analyzer.service'] %}
+{% include 'quadlets/_unit.j2' %}
+[Container]
+ContainerName=sovereign-llm-hasher
+Image={{ (boundary_builds | selectattr('name', 'equalto', 'llm-hasher') | first).image }}
+# Host network: loopback means the host's loopback. Binds 127.0.0.1 only.
+Network=host
+Volume=sovereign-vault-data.volume:/var/lib/llm-hasher
+Environment=LISTEN_ADDR=127.0.0.1:{{ ports.llm_hasher }}
+Environment=VAULT_PATH=/var/lib/llm-hasher/vault.db
+Environment=MAPPING_TTL=24h
+Environment=PURGE_INTERVAL=10m
+# A configured detector that is down makes /v1/tokenize refuse (D8, fail closed).
+Environment=PRESIDIO_URL=http://127.0.0.1:{{ ports.presidio_analyzer }}
+Environment=PRESIDIO_REQUIRED=true
+Environment=MIN_SCORE=0.4
+Environment=TOKEN_STYLE=preserving
+Environment=LOG_LEVEL=info
+ReadOnly=true
+ReadOnlyTmpfs=false
+Tmpfs=/tmp:rw,noexec,nosuid,size=32m
+DropCapability=ALL
+NoNewPrivileges=true
+HealthCmd=wget --quiet --tries=1 --spider http://127.0.0.1:{{ ports.llm_hasher }}/healthz
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+HealthStartPeriod=5s
+PodmanArgs=--memory=512m
+{% include 'quadlets/_tail.j2' %}

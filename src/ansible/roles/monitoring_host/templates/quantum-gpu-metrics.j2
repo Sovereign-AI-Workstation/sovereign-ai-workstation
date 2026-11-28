@@ -1,0 +1,54 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# AMD GPU metrics from amdgpu sysfs, written atomically for node_exporter's
+# textfile collector. Run by quantum-gpu-metrics.timer every {{ monitoring_host_gpu_interval }}.
+set -euo pipefail
+out="{{ monitoring_host_textfile_dir }}/quantum_gpu.prom"
+tmp="$(mktemp "${out}.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+{% raw %}
+r() { cat "$1" 2>/dev/null || true; }
+{
+  echo "# HELP quantum_gpu_busy_percent GPU utilisation (amdgpu gpu_busy_percent)."
+  echo "# TYPE quantum_gpu_busy_percent gauge"
+  echo "# HELP quantum_gpu_vram_used_bytes VRAM in use."
+  echo "# TYPE quantum_gpu_vram_used_bytes gauge"
+  echo "# HELP quantum_gpu_vram_total_bytes VRAM size."
+  echo "# TYPE quantum_gpu_vram_total_bytes gauge"
+  echo "# HELP quantum_gpu_power_watts Average board power."
+  echo "# TYPE quantum_gpu_power_watts gauge"
+  echo "# HELP quantum_gpu_power_cap_watts Board power limit."
+  echo "# TYPE quantum_gpu_power_cap_watts gauge"
+  echo "# HELP quantum_gpu_temperature_celsius Temperature per sensor (edge, junction, mem)."
+  echo "# TYPE quantum_gpu_temperature_celsius gauge"
+  echo "# HELP quantum_gpu_fan_rpm Fan speed."
+  echo "# TYPE quantum_gpu_fan_rpm gauge"
+  for card in /sys/class/drm/card*; do
+    name="${card##*/}"
+    [[ $name == *-* ]] && continue                     # connectors (card1-DP-1)
+    dev="$card/device"
+    [[ "$(r "$dev/vendor")" == 0x1002 ]] || continue   # AMD only
+    pci="$(basename "$(readlink -f "$dev")")"
+    l="card=\"$name\",pci=\"$pci\""
+    v="$(r "$dev/gpu_busy_percent")";   [[ -n $v ]] && echo "quantum_gpu_busy_percent{$l} $v"
+    v="$(r "$dev/mem_info_vram_used")"; [[ -n $v ]] && echo "quantum_gpu_vram_used_bytes{$l} $v"
+    v="$(r "$dev/mem_info_vram_total")";[[ -n $v ]] && echo "quantum_gpu_vram_total_bytes{$l} $v"
+    for hw in "$dev"/hwmon/hwmon*; do
+      [[ -d $hw ]] || continue
+      p="$(r "$hw/power1_average")"; [[ -z $p ]] && p="$(r "$hw/power1_input")"
+      [[ -n $p ]] && awk -v v="$p" -v l="$l" 'BEGIN{printf "quantum_gpu_power_watts{%s} %.3f\n", l, v/1000000}'
+      c="$(r "$hw/power1_cap")"
+      [[ -n $c ]] && awk -v v="$c" -v l="$l" 'BEGIN{printf "quantum_gpu_power_cap_watts{%s} %.3f\n", l, v/1000000}'
+      for t in "$hw"/temp*_input; do
+        [[ -e $t ]] || continue
+        s="$(r "${t%_input}_label")"; s="${s:-${t##*/}}"
+        v="$(r "$t")"; [[ -n $v ]] && awk -v v="$v" -v l="$l" -v s="$s" 'BEGIN{printf "quantum_gpu_temperature_celsius{%s,sensor=\"%s\"} %.1f\n", l, s, v/1000}'
+      done
+      v="$(r "$hw/fan1_input")"; [[ -n $v ]] && echo "quantum_gpu_fan_rpm{$l} $v"
+    done
+  done
+} > "$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" "$out"
+trap - EXIT
+{% endraw %}

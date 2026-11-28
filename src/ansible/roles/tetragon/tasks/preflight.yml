@@ -1,0 +1,41 @@
+---
+- name: Require kernel BTF
+  ansible.builtin.stat:
+    path: /sys/kernel/btf/vmlinux
+  register: tetragon_btf
+
+- name: Read kernel lockdown and active LSMs
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop: [/sys/kernel/security/lockdown, /sys/kernel/security/lsm]
+  register: tetragon_kernel_security
+
+- name: Read the installed Tetragon version
+  ansible.builtin.command:
+    argv: [/usr/local/bin/tetragon, --version]
+  register: tetragon_installed
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Report
+  ansible.builtin.debug:
+    msg:
+      - "BTF: {{ tetragon_btf.stat.exists }}"
+      - "lockdown: {{ tetragon_kernel_security.results[0].content | b64decode | trim }}"
+      - "LSMs: {{ tetragon_kernel_security.results[1].content | b64decode | trim }} (no bpf: LSM-hook enforcement unavailable; kprobe Sigkill is used instead)"
+      - "Installed: {{ tetragon_installed.stdout | default('none') | trim }}"
+
+- name: Assert the prerequisites
+  ansible.builtin.assert:
+    that:
+      - tetragon_btf.stat.exists
+      - tetragon_sha256 | length == 64
+      - >-
+        tetragon_installed.rc != 0 or tetragon_version in tetragon_installed.stdout
+        or tetragon_allow_upgrade | bool
+    fail_msg: >-
+      Need: kernel BTF ({{ tetragon_btf.stat.exists }}); tetragon_sha256 pinned
+      ({{ tetragon_sha256 | length == 64 }}); and either no Tetragon, v{{ tetragon_version }},
+      or -e tetragon_allow_upgrade=true (installed: {{ tetragon_installed.stdout | default('none') | trim }}).
+    quiet: true

@@ -1,0 +1,49 @@
+---
+# /srv/sync/GoogleDrive -> ~/GoogleDrive, same fstab form as the hand-set
+# OneDrive and Dropbox lines (reinstall runbook Phase 10):
+#   /srv/sync/GoogleDrive /home/operator/GoogleDrive none bind,nodev,nosuid,noexec,nofail,x-systemd.requires-mounts-for=/srv/sync 0 0
+
+- name: Create the bind source on sync
+  ansible.builtin.file:
+    path: "{{ gdrive_bind_source }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+
+- name: Create the mount point under the home
+  ansible.builtin.file:
+    path: "{{ gdrive_sync_dir_abs }}"
+    state: directory
+    owner: "{{ admin_user }}"
+    group: "{{ admin_user }}"
+    mode: "0700"
+  when: not gdrive_bind_mounted | bool
+  register: gdrive_mountpoint
+
+- name: Make the empty mount point immutable
+  # Only while nothing is mounted on it: with the bind up, chattr would land on
+  # the sync directory instead.
+  ansible.builtin.file:
+    path: "{{ gdrive_sync_dir_abs }}"
+    attributes: "+i"
+  when:
+    - gdrive_mountpoint_immutable | bool
+    - not gdrive_bind_mounted | bool
+    - not (ansible_check_mode and gdrive_mountpoint is changed)
+
+- name: Add the bind to fstab and mount it
+  ansible.posix.mount:
+    src: "{{ gdrive_bind_source }}"
+    path: "{{ gdrive_sync_dir_abs }}"
+    fstype: none
+    opts: "{{ gdrive_bind_opts }}"
+    dump: "0"
+    passno: "0"
+    state: mounted
+  register: gdrive_fstab
+
+- name: Regenerate mount units from fstab
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: gdrive_fstab is changed and not ansible_check_mode

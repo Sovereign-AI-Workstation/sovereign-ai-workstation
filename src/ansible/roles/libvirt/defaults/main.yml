@@ -1,0 +1,102 @@
+---
+# libvirt/KVM for quantum: system-mode libvirt (qemu:///system), images on the
+# vm volume at /srv/vm, ready for a Windows 11 guest (OVMF Secure Boot,
+# swtpm TPM 2.0). The role installs and configures; it defines no guest.
+# Status: tested on quantum 2026-10-20 (apply, smoke guest, verify). Package names and versions,
+# maintainer-script behaviour, the socket unit and the virt-aa-helper profile
+# were read from the resolute (26.04) archive debs, libvirt 12.0.0-1ubuntu5.
+
+libvirt_state: present              # present | absent
+
+# resolute versions on 2026-10-20: qemu 1:10.2.1+ds-1ubuntu3, libvirt
+# 12.0.0-1ubuntu5, virt-manager 1:5.1.0-1, ovmf 2025.11-3ubuntu7, swtpm 0.10.1.
+libvirt_packages:
+  - qemu-system-x86
+  - qemu-utils
+  - qemu-system-modules-spice       # SPICE graphics; virt-manager's default for Windows guests
+  - libvirt-daemon-system           # monolithic libvirtd (libvirtd.socket), not the modular virtqemud
+  - libvirt-clients
+  - virtinst
+  - virt-manager
+  - ovmf                            # OVMF_CODE_4M.secboot.fd + MS-enrolled vars (Windows 11 Secure Boot)
+  - swtpm
+  - swtpm-tools
+  - passt                           # user-mode guest networking: no bridge, no dnsmasq, no ip_forward
+
+libvirt_uri: qemu:///system
+
+# --- Storage -------------------------------------------------------------------
+# /srv/vm must be the vm mount (host_vars storage_volumes); fail closed
+# otherwise, or the first disk image lands on the 250 GB root.
+libvirt_vm_root: /srv/vm
+libvirt_vm_label: vm
+libvirt_vm_root_mode: "0755"        # root:root; the mount root holds lost+found and the pool dirs
+
+# The pool named `default` is the one virt-manager uses for new disks; defining
+# it here on /srv/vm/images stops virt-manager creating it on the root fs at
+# /var/lib/libvirt/images. root:root 0711, as Ubuntu sets that directory:
+# libvirt (dynamic_ownership) hands each image to libvirt-qemu while its guest
+# runs, and nobody else can list or replace the images.
+# The iso pool belongs to admin_user so install media can be dropped in without
+# sudo; libvirt relabels each ISO for the guest and restores it afterwards.
+libvirt_pools:
+  - {name: default, path: /srv/vm/images, owner: root, group: root, mode: "0711"}
+  - {name: iso, path: /srv/vm/iso, owner: "{{ admin_user }}", group: root, mode: "0755"}
+
+# --- Access --------------------------------------------------------------------
+# polkit: libvirt-sock 0666 + auth_unix_rw = "polkit". Every connection from
+#         admin_user asks for the admin password (polkit auth_admin_keep, from
+#         the KDE agent in virt-manager); non-interactive processes running as
+#         admin_user get nothing. admin_user is kept OUT of the libvirt group.
+# group:  Ubuntu's default. Socket 0660 root:libvirt, auth none, and
+#         60-libvirt.rules lets the group in without a password. Membership is
+#         passwordless root (a guest can be given any host block device).
+# Note: libvirt-daemon-driver-qemu's postinst adds every sudo member to the
+# libvirt group on EVERY configure, upgrades included. Under `polkit` the role
+# removes admin_user again and verify fails until it has.
+libvirt_access: polkit              # polkit | group
+
+# --- Networking ----------------------------------------------------------------
+# The package autostarts the NAT network `default` on first install: virbr0,
+# dnsmasq listening on 192.168.122.1:53/67 (a non-loopback listener, Invariant
+# 3), and net.ipv4.ip_forward=1 host-wide. Off unless declared. Guests use
+# passt per interface instead (<interface type='user'><backend type='passt'/>).
+libvirt_default_network: false
+
+# Remote access is never wanted; masked so nothing can enable them.
+libvirt_masked_units: [libvirtd-tcp.socket, libvirtd-tls.socket]
+
+# --- Host shutdown (/etc/default/libvirt-guests) ---------------------------------
+# Default is ON_SHUTDOWN=suspend: a managed save of guest RAM to
+# /var/lib/libvirt/qemu/save on the root fs. Windows gets an ACPI shutdown.
+libvirt_guests:
+  ON_BOOT: ignore
+  ON_SHUTDOWN: shutdown
+  SHUTDOWN_TIMEOUT: "180"
+  PARALLEL_SHUTDOWN: "0"
+
+# --- Smoke test ----------------------------------------------------------------
+# A transient guest (q35, OVMF Secure Boot with enrolled keys, swtpm TPM 2.0,
+# 64 MiB qcow2 in the default pool, optionally a passt NIC) runs for a few
+# seconds and is destroyed. Fails the run on any AppArmor denial for a libvirt
+# profile. Tag libvirt-smoke.
+libvirt_smoke: true
+libvirt_smoke_passt: true
+libvirt_smoke_name: quantum-libvirt-smoke
+libvirt_smoke_uuid: 6b1d0f2e-6a4c-4c1e-9b7f-0c0a4c51b001
+
+# --- Guest backup (/usr/local/sbin/libvirt-guest-backup, daily timer) ----------
+# One complete set per persistent guest: disk image(s), domain XML, OVMF NVRAM
+# and the swtpm state. The swtpm state holds the vTPM that BitLocker seals its
+# key to: a disk without it opens only with the recovery key. So a set is the
+# ciphertext AND its key together. It lives only on backups (LUKS2), root 0700.
+# A set is taken only while the guest is shut off (otherwise disk, NVRAM and TPM
+# would not match), and is discarded if the guest starts during the copy.
+libvirt_backup_enabled: true
+libvirt_backup_dir: /var/backups/libvirt
+libvirt_backup_keep: 2                  # complete sets per guest
+libvirt_backup_oncalendar: "*-*-* 03:40"
+libvirt_backup_script: /usr/local/sbin/libvirt-guest-backup
+
+# --- Rollback ------------------------------------------------------------------
+libvirt_remove_packages: false      # with state=absent: also apt-remove libvirt_packages (never purges, never touches /srv/vm)

@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Daily backup of shut-off libvirt guests (roles/libvirt)
+
+[Timer]
+OnCalendar={{ libvirt_backup_oncalendar }}
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

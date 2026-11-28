@@ -1,0 +1,59 @@
+---
+# Read-only. Proves the tag reached udev's database and logind applied the
+# ACL, rather than only that the file exists.
+- name: List hidraw nodes
+  ansible.builtin.find:
+    paths: /dev
+    patterns: "hidraw*"
+    file_type: any
+  register: webusb_hidraw
+  check_mode: false
+
+- name: Read the current udev tags of each hidraw node
+  ansible.builtin.command: udevadm info --query=property --property=CURRENT_TAGS --value {{ item.path }}
+  loop: "{{ webusb_hidraw.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: webusb_tags
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Collect hidraw nodes carrying uaccess
+  ansible.builtin.set_fact:
+    webusb_tagged: >-
+      {{ webusb_tags.results
+         | selectattr('stdout', 'defined')
+         | selectattr('stdout', 'search', ':uaccess:')
+         | map(attribute='item.path') | list }}
+
+- name: Read the ACL on tagged nodes (needs getfacl from the acl package)
+  ansible.builtin.command: getfacl -cp {{ item }}
+  loop: "{{ webusb_tagged }}"
+  register: webusb_acl
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: webusb_state == 'present'
+
+- name: Assert at least one hidraw node is tagged uaccess
+  ansible.builtin.assert:
+    that: webusb_tagged | length > 0
+    fail_msg: >-
+      No /dev/hidraw* node carries the uaccess tag. Check that a HID device
+      is attached{{ ' with a vendor in webusb_vendors' if webusb_vendors | length else '' }},
+      then `udevadm test /sys/class/hidraw/hidraw0` and
+      `udevadm info /dev/hidraw0 | grep TAGS`.
+  when:
+    - webusb_state == 'present'
+    - webusb_verify_strict | bool
+    - webusb_hidraw.files | length > 0
+    - not ansible_check_mode
+
+- name: Report
+  ansible.builtin.debug:
+    msg:
+      - "state: {{ webusb_state }}, scope: {{ webusb_vendors | join(', ') if webusb_vendors | length else 'ALL USB and hidraw devices' }}"
+      - "hidraw nodes: {{ webusb_hidraw.files | length }}, tagged uaccess: {{ webusb_tagged | length }}"
+      - "user ACL for {{ admin_user | default('?') }}: {{ webusb_acl.results | default([]) | selectattr('stdout', 'defined') | selectattr('stdout', 'search', 'user:' ~ (admin_user | default('-')) ~ ':rw') | list | length }} of {{ webusb_tagged | length }}{{ ' (getfacl missing?)' if (webusb_acl.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 2) | list | length) else '' }}"
+      - "Chrome: replug the device or reload the configurator page."

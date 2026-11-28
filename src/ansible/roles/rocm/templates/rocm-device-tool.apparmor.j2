@@ -1,0 +1,122 @@
+# {{ ansible_managed }}
+# /etc/apparmor.d/rocm-{{ item.name }} — rendered by roles/rocm from the live
+# inventory of {{ rocm_tree.stdout }}/bin. Do not edit on the host.
+#
+# {{ item.name }}: GPU device tool. Attached by resolved path, because
+# {{ rocm_tree.stdout }}/bin/{{ item.name }} may be a symlink and AppArmor
+# attaches on the target.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile rocm-{{ item.name }} {{ item.path }}{{ ' flags=(complain)' if rocm_apparmor_complain | bool else '' }} {
+  include <abstractions/base>
+  include <abstractions/consoles>          # output to the caller's terminal
+  include <abstractions/{{ apparmor_gpu_abstraction }}>
+{% if item.python %}
+  include <abstractions/python>
+  # Script attachment: the profile also covers the interpreter it runs under.
+  /usr/bin/python3* ix,
+  /usr/bin/env ix,
+  # `#!/usr/bin/env python3` takes the first python3 on PATH. With a
+  # virtualenv active that is the venv's python (a link to /usr/bin/python3*,
+  # so the rule above applies), which then reads its pyvenv.cfg and
+  # site-packages at start-up. Read-only; network stays denied.
+  owner @{HOME}/.virtualenvs/** mr,
+  owner @{HOME}/{.venv,venv}/** mr,
+  {{ item.path }} r,
+  # rocm_agent_enumerator falls back to running rocminfo; it runs under its
+  # own profile, not this one.
+  {{ rocm_tree.stdout }}/bin/rocminfo Px,
+{% else %}
+  {{ item.path }} mr,
+{% endif %}
+
+  # The ROCm runtime and its Python packages, read-only.
+  /opt/rocm/ r,
+  /opt/rocm/core{,-{{ rocm_major }}} r,       # alternatives links into the tree
+  {{ rocm_tree.stdout }}/ r,
+  {{ rocm_tree.stdout }}/** mr,
+  /etc/ld.so.cache r,
+  /etc/os-release r,
+  /usr/lib/os-release r,
+
+  # Telemetry beyond the GPU abstraction: hwmon, power, clocks, firmware.
+  @{sys}/class/hwmon/ r,
+  @{sys}/devices/pci*/**/hwmon/** r,
+  @{sys}/kernel/debug/dri/** r,            # some queries; root only, absent otherwise
+{% if item.name == 'amd-smi' %}
+
+  # [obs] amdsmi_init() also probes for AMD NICs (ionic, bnxt_en) by walking
+  # /sys/class/net. EACCES there makes init fail as a whole, which amd-smi
+  # reports as "Drivers not loaded" (2026-10-04, strace). Read-only sysfs;
+  # the profile still denies inet/inet6, so this grants no network access.
+  @{sys}/class/net/ r,
+  @{sys}/devices/**/net/ r,
+  @{sys}/devices/**/net/*/ r,
+  @{sys}/devices/**/net/*/{device,uevent,address,ifindex,type} r,
+  @{sys}/devices/**/net/*/device/{driver,uevent,vendor,device} r,
+{% endif %}
+
+{% if item.name == 'rocm-smi' %}
+
+  # [obs] --showpids resolves each KFD pid's name with
+  # subprocess.check_output("ps -p PID -o comm=", shell=True): a shell, then
+  # ps. Refused, rocm-smi dies with PermissionError '/bin/sh' (2026-10-16).
+  # [inf] ps reads /proc broadly and resolves uids to names.
+  /{usr/,}bin/{,da}sh ix,
+  /usr/bin/ps ix,
+  include <abstractions/nameservice>
+  @{PROC}/ r,
+  @{PROC}/[0-9]*/ r,                       # [obs 2026-10-16] ps opens each pid dir ("lookup self")
+  @{PROC}/[0-9]*/{stat,status,cmdline,comm} r,
+  # [obs 2026-10-16] rocm-smi caches the boot partition modes in /tmp; the
+  # files may belong to another user (root's ai-power-control), so not owner.
+  /tmp/rocmsmi_boot_*_partition_* r,
+  @{PROC}/{uptime,meminfo,loadavg} r,
+  @{PROC}/sys/kernel/{pid_max,osrelease} r,
+  @{PROC}/tty/drivers r,
+{% endif %}
+
+{% if item.sysfs_write %}
+  # Power and fan control, used by roles/automation's ai-power-control. The
+  # values themselves are limited by the driver's own range (294-350 W, H2).
+  @{sys}/devices/pci*/**/power_dpm_force_performance_level w,
+  @{sys}/devices/pci*/**/pp_* w,
+  @{sys}/devices/pci*/**/hwmon/hwmon*/{power1_cap,pwm1,pwm1_enable,fan1_target,fan1_enable} w,
+{% else %}
+  deny @{sys}/** w,
+{% endif %}
+
+  /tmp/ r,                                 # [obs] tempfile directory check
+  owner /tmp/** rw,                        # Python tempfiles
+
+  # [obs] Ubuntu's apport excepthook, when a tool crashes. Denied on purpose
+  # (no crash reports of GPU tooling) and silently: deny rules are not logged.
+  deny /etc/apt/** r,
+  deny /etc/default/apport r,
+  deny /usr/share/dpkg/** r,
+  # librocm_smi / libamd_smi serialise access through a POSIX shared-memory
+  # mutex: shm_open() then fchmod() on /dev/shm/<name>. Without it rocm-smi
+  # fails with "shm_open: Invalid argument" (2026-10-04, enforce mode). Not
+  # owner-restricted: the mutex is shared by root (ai-power-control) and
+  # the user.
+  /dev/shm/ r,
+  /dev/shm/{rocm_smi,amdsmi,amd_smi}* rwk,
+  # Python's multiprocessing.Lock() (rocm-smi's printLog) is a named POSIX
+  # semaphore. glibc's sem_open() writes /dev/shm/sem.XXXXXX, mmaps it, then
+  # link()s it to /dev/shm/sem.<name> and unlinks the temporary: so l as well
+  # as rw (2026-10-04: rwk alone still gave EACCES).
+  owner /dev/shm/sem.* rwkl,
+
+  deny network inet,
+  deny network inet6,
+  deny @{HOME}/.ssh/** rw,
+  deny @{HOME}/.gnupg/** rw,
+  deny /etc/credstore/** rw,
+  deny /etc/step-ca/** rw,
+  deny /var/backups/** rw,
+  # [obs] Python scans the cwd on sys.path; when run from the vault that is a
+  # directory read. Denied silently; importlib treats EACCES as "not here".
+  deny "{{ vault_path }}/" r,
+  deny "{{ vault_path }}/**" rw,
+}

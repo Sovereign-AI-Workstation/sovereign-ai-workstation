@@ -1,0 +1,126 @@
+---
+# ---------------- preflight: read-only, runs in --check too ----------------
+- name: Check that BlueZ is installed
+  ansible.builtin.stat:
+    path: /etc/bluetooth
+  register: bt_bluez
+  tags: [always]
+
+- name: Assert BlueZ is present
+  ansible.builtin.assert:
+    that: bt_bluez.stat.isdir | default(false)
+    fail_msg: "/etc/bluetooth does not exist — install bluez before running this"
+  tags: [always]
+
+- name: Find the source files
+  ansible.builtin.stat:
+    path: "{{ bt_hid_src }}/{{ item }}"
+  loop:
+    - 81-disable-intel-bt.rules
+    - btusb-no-autosuspend.conf
+    - bluetooth-resume.service
+    - bluetooth-resume.sh
+  register: bt_sources
+  tags: [always]
+
+- name: Assert every source file is present
+  ansible.builtin.assert:
+    that: bt_sources.results | map(attribute='stat.exists') | select('false') | list | length == 0
+    fail_msg: "missing files in {{ bt_hid_src }} — run from src/sovereign-workstation-setup/"
+  tags: [always]
+
+- name: Enumerate Intel USB devices
+  ansible.builtin.shell: |
+    set -o pipefail
+    for d in /sys/bus/usb/devices/*/idVendor; do
+      [ -r "$d" ] || continue
+      if [ "$(cat "$d")" = "{{ bt_hid_intel_vendor }}" ]; then dirname "$d"; fi
+    done
+  args:
+    executable: /bin/bash
+  register: bt_intel
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Report the Intel controller state
+  ansible.builtin.debug:
+    msg: >-
+      Intel USB devices found: {{ bt_intel.stdout_lines | length }}
+      {{ bt_intel.stdout_lines | join(', ') }}
+      {{ ('(the controller in use: the disable rule is removed and it is re-authorized)'
+          if bt_intel.stdout_lines | length > 0 else
+          '(NONE FOUND: the Intel controller is meant to be in use; check BIOS and lsusb)')
+         if not (bt_hid_disable_intel | bool) else
+         ('(already off the bus — the udev rule is working)'
+          if bt_intel.stdout_lines | length == 0 else
+          '(will be removed at next boot, or now with -e bt_hid_deauthorize_intel_now=true)') }}
+  tags: [always]
+
+- name: Assert at most one Intel USB device, so the rule cannot hit something unexpected
+  ansible.builtin.assert:
+    that: bt_intel.stdout_lines | length <= 1
+    fail_msg: >-
+      More than one Intel USB device is present. 81-disable-intel-bt.rules matches
+      vendor {{ bt_hid_intel_vendor }} alone and would deauthorize all of them.
+      Narrow the rule with idProduct before proceeding — run: lsusb -d {{ bt_hid_intel_vendor }}:
+  tags: [always]
+
+- name: Look for bonds on adapters, so a deauthorize cannot orphan the keyboard
+  ansible.builtin.find:
+    paths: /var/lib/bluetooth
+    patterns: "{{ bt_hid_keyboard_mac }}"
+    file_type: directory
+    recurse: true
+    depth: 2
+  register: bt_bonds
+  changed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Report the bond location
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'No bond for ' ~ bt_hid_keyboard_mac ~ ' on any adapter. Re-pair with the keyboard in
+         pairing mode after this run (hold Fn+<slot> 4s until the LED flashes fast).'
+         if bt_bonds.matched == 0 else
+         'Bond found: ' ~ (bt_bonds.files | map(attribute='path') | join(', ')) }}
+  tags: [always]
+
+# ------------------------- pre-change copies (D12) -------------------------
+- name: Compute the backup directory
+  ansible.builtin.set_fact:
+    bt_hid_backup_dir: >-
+      {{ bt_hid_backup_root }}/pre-bluetooth-hid-{{ lookup('ansible.builtin.pipe', 'date +%Y-%m-%d-%H%M') }}
+  tags: [always]
+
+- name: Create the backup directory
+  ansible.builtin.file:
+    path: "{{ bt_hid_backup_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: not ansible_check_mode
+  tags: [always]
+
+- name: Copy what this run may change
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ bt_hid_backup_dir }}/{{ item | basename }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0600"
+  loop:
+    - "{{ bt_hid_main_conf }}"
+    - "{{ bt_hid_input_conf }}"
+    - "{{ bt_hid_modprobe_file }}"
+    - /etc/modprobe.d/btusb.conf
+    - /etc/modprobe.d/btusb_disable_autosuspend.conf
+    - /etc/udev/rules.d/81-disable-intel-bt.rules
+    - "{{ bt_hid_resume_unit }}"
+  failed_when: false
+  when: not ansible_check_mode
+  tags: [always]

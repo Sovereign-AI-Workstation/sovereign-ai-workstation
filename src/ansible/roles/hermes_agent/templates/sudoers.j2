@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+# The operator may start Hermes sessions (fenced, as {{ hermes_user }}). Nothing else.
+# hermes-run itself refuses --sandbox-exec when called through sudo.
+Defaults!/usr/local/sbin/hermes-run env_reset
+{{ admin_user }} ALL=(root) NOPASSWD: /usr/local/sbin/hermes-run

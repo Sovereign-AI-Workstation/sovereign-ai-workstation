@@ -1,0 +1,63 @@
+---
+- name: Create the hermes group
+  ansible.builtin.group: {name: "{{ hermes_user }}", system: true}
+
+- name: Create the hermes user (no shell, no supplementary groups, no subuids)
+  ansible.builtin.user:
+    name: "{{ hermes_user }}"
+    group: "{{ hermes_user }}"
+    groups: ''
+    append: false
+    system: true
+    home: "{{ hermes_state }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+    comment: Hermes Agent (change record hermes-agent)
+
+- name: Look up the uid
+  ansible.builtin.command: {argv: [id, -u, "{{ hermes_user }}"]}
+  register: hermes_id
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: [always]
+
+- name: Note whether the rest of the plan can be evaluated
+  ansible.builtin.set_fact:
+    hermes_pending: "{{ hermes_id.rc != 0 }}"
+    hermes_uid: "{{ hermes_id.stdout | default('') | trim }}"
+  tags: [always]
+
+- name: Report the first-run plan (dry run)
+  ansible.builtin.debug:
+    msg: "First run: user '{{ hermes_user }}' would be created; tasks that need its uid are not evaluated in this dry run."
+  when: hermes_pending | bool
+
+- name: Assert the account holds no extra group (no render, video, sudo)
+  ansible.builtin.command: {argv: [id, -Gn, "{{ hermes_user }}"]}
+  register: hermes_groups
+  changed_when: false
+  check_mode: false
+  failed_when: hermes_groups.stdout.split() | difference([hermes_user]) | length > 0
+  when: not hermes_pending | bool
+
+- name: State and workspace directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ hermes_user }}"
+    group: "{{ hermes_user }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ hermes_state }}", mode: "0700"}
+    - {path: "{{ hermes_home }}", mode: "0700"}
+    - {path: "{{ hermes_workspace_root }}", mode: "0750"}
+    - {path: "{{ hermes_workspace }}", mode: "2770"}
+  when: not hermes_pending | bool
+
+- name: Let the operator read and write the workspace (group; next login)
+  ansible.builtin.user:
+    name: "{{ admin_user }}"
+    groups: ["{{ hermes_user }}"]
+    append: true
+  when: hermes_operator_in_group | bool and not hermes_pending | bool

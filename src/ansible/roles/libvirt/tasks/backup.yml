@@ -1,0 +1,28 @@
+---
+# Daily backup of every persistent guest, taken only while it is shut off.
+# Status: UNTESTED on quantum (no guest existed when written, 2026-10-20).
+- name: Install the guest backup script
+  ansible.builtin.template:
+    src: libvirt-guest-backup.sh.j2
+    dest: "{{ libvirt_backup_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the backup service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [libvirt-guest-backup.service, libvirt-guest-backup.timer]
+  register: libvirt_backup_units
+
+- name: Enable the backup timer (or disable it)
+  ansible.builtin.systemd_service:
+    name: libvirt-guest-backup.timer
+    enabled: "{{ libvirt_backup_enabled | bool }}"
+    state: "{{ 'started' if libvirt_backup_enabled | bool else 'stopped' }}"
+    daemon_reload: "{{ libvirt_backup_units is changed }}"
+  when: not (ansible_check_mode and libvirt_backup_units is changed)
