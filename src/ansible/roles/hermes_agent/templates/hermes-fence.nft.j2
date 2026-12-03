@@ -2,7 +2,8 @@
 # {{ ansible_managed }}
 # Egress fence for uid {{ hermes_uid }} ({{ hermes_user }}): Hermes Agent and everything it spawns.
 # Allowed: 127.0.0.1:{{ ports.gateway }} (sovereign gateway), the stub resolver, and
-# GitHub's published ranges on tcp {{ hermes_github_ports | join('/') }}. Everything else is rejected.
+# GitHub's published ranges on tcp {{ hermes_github_ports | join('/') }}. Everything else from that uid
+# is rejected. Packets of other users, and packets without a socket, never enter chain fenced.
 # The GitHub sets start empty (fail closed) and are filled by hermes-fence-refresh.
 table inet hermes_fence
 delete table inet hermes_fence
@@ -13,7 +14,14 @@ table inet hermes_fence {
   counter wan_rejects { }
   chain output {
     type filter hook output priority filter; policy accept;
-    meta skuid != {{ hermes_uid }} accept
+    # Positive match only. A packet with no owning socket (kernel-sent TCP RST/ACK
+    # after close, ICMP, IPv6 ND, ...) has no skuid: `meta skuid != uid accept`
+    # does not match it, so it fell through to the reject rules for every user
+    # on the host (found 3 Dec 2026 in quantum's opsrun fence). With goto it
+    # stays on the accept policy.
+    meta skuid {{ hermes_uid }} goto fenced
+  }
+  chain fenced {
     oifname "lo" ip daddr 127.0.0.1 tcp dport {{ ports.gateway }} accept
 {% for ip in hermes_loopback_dns %}
     oifname "lo" ip daddr {{ ip }} meta l4proto { tcp, udp } th dport 53 accept
